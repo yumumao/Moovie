@@ -28,15 +28,16 @@ function report(s){
   const errors=sources.map(r=>r.error||(!r.last?'uninitialized':null));
   const ready=Boolean(s.text&&s.success),failed=errors.some(Boolean);
   const stale=ready && (failed||Boolean(s.seed));
-  const overdue=s.period && epoch()>s.next+900;
+  const scheduled=sources.length>0 && Boolean(s.period);
+  const overdue=scheduled && epoch()>s.next+900;
   const state=!ready?'snapshot':stale?'stale':overdue?'overdue':'ok';
   const error=state==='ok'?null:state==='overdue'?'overdue':errors.find(Boolean)||'uninitialized';
   const status={version:1,state,last_attempt:ready?(s.attempt||s.success):null,last_success:ready?s.success:null,
     last_change:ready?(s.changed||s.success):null,last_scheduled:ready?(s.scheduled||null):null,
-    count:ready?s.count:null,bytes:ready?s.text.length:null,interval:s.period||86400,next_run:s.next||4102444800,
+    count:ready?s.count:null,bytes:ready?s.text.length:null,interval:s.period||86400,next_run:scheduled?s.next:4102444800,
     failures:stale?Math.max(1,s.failures):0,error};
   const h={'X-Sub-State':state==='ok'?'cached':state==='overdue'?'stale':state,'X-Sub-Interval':String(s.period),
-    'X-Sub-Inputs':errors.map(e=>e||'ok').join(','),'X-Sub-Next':String(s.next),'X-Sub-Managed':'1',
+    'X-Sub-Inputs':errors.map(e=>e||'ok').join(','),'X-Sub-Next':String(scheduled?s.next:0),'X-Sub-Managed':'1',
     'X-Sub-Cached':String(sources.filter(r=>r.error&&r.last).length),'X-Sub-Count':String(s.count)};
   if(error)h['X-Sub-Error']=error;
   if(s.success)h['X-Sub-Success']=String(s.success);
@@ -81,8 +82,8 @@ export class CatalogStore {
       const s=await this.load();const {status,h}=report(s);
       if(path==='/status'){
         if(request.headers.get('X-Service-Features')==='multi-v1'){
-          Object.assign(status,{multi:{inputs:h['X-Sub-Inputs'].split(',').map(e=>e==='ok'?null:e),
-            cached:Number(h['X-Sub-Cached']),manual:!s.period}});
+          Object.assign(status,{multi:{inputs:h['X-Sub-Inputs'].split(',').filter(Boolean).map(e=>e==='ok'?null:e),
+            cached:Number(h['X-Sub-Cached']),manual:!s.period||!h['X-Sub-Inputs']}});
         }
         return reply(status,200,h);
       }

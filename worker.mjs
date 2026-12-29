@@ -123,12 +123,19 @@ function numberRoutes(sites) {
   }
 }
 
-export function formatSites(sites) {
+export function formatSites(sites, outputOrder) {
   numberRoutes(sites);
   for (const site of Object.values(sites)) {
     if (!isAccelerated(site)) continue;
     const title=site.name.trim().replace(/^[🎬⚡\uFE0F\s]+/u,'');
     site.name='⚡'+title.slice(0,99).replace(/[\uD800-\uDBFF]$/,'');
+  }
+  // Number duplicate names first. Moving a site must not move its label to a different API.
+  if(outputOrder?.length){
+    const rank=new Map(outputOrder.map((id,i)=>[id,i]));
+    const items=Object.entries(sites).map(([key,site])=>({key,site,index:rank.get(identity(site.api))??Infinity}));
+    items.sort((a,b)=>a.index-b.index);
+    sites=Object.fromEntries(items.map(({key,site})=>[key,site]));
   }
   const config={cache_time:TTL, api_site:sites}, count=Object.keys(sites).length;
   return {config, text:pack(config), count};

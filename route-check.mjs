@@ -1,10 +1,9 @@
 // Only called on explicit, authenticated requests. No browsing, playback or storage of titles.
-import {sourceUrl} from './catalog.mjs';
+import {sourceUrl,entries} from './catalog.mjs';
 const maxBytes=512*1024;
 export function savedRoutes(s,apis){
   if(!Array.isArray(apis)||!apis.length||apis.length>3||new Set(apis).size!==apis.length)throw Error('Bad selection');
-  const stored=new Set((s.seed||[]).map(r=>r.api));
-  for(const src of s.sources)if(src.enabled)for(const row of src.rows)stored.add(row.api);
+  const stored=new Set(entries(s).map(r=>r.api));
   return apis.map(api=>{
     if(!stored.has(api))throw Error('Bad selection');
     const u=new URL(sourceUrl(api));

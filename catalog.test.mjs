@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {start,apply,inspect,parseSource,similar,sourceUrl} from './catalog.mjs';
 import {pack,decodeFormat2} from './worker.mjs';
+import {savedRoutes} from './route-check.mjs';
 const site=(name,key)=>({key,name,api:`https://${key}.example.org/api/`,detail:`https://${key}.example.org`});
 const first=site('银河星空资源','a'), other=site('山川影院','b');
 const text=(...sites)=>pack({cache_time:7200,api_site:Object.fromEntries(sites.map(({key,...s})=>[key,s]))});
@@ -18,7 +19,7 @@ const get=(s,code)=>inspect(s).rows.find(r=>r.id.startsWith(code+'.'));
 const source=(x,y,z)=>async s=>{const r=[x,y,z][Number(s.id)-1];if(!r)throw Error('http-530');return r};
 const refresh=(s,...b)=>apply(s,{action:'refresh'},200+s.rev,source(...b));
 const decide=(s,code,action)=>apply(s,{action,ids:[get(s,code).id]},300+s.rev);
-test('either a mostly similar label or canonical address triggers review even across feeds; release is scoped',async()=>{
+test('same address stays blocked across feeds; similar names on distinct URLs need separate review',async()=>{
   let s=await refresh(boot(),json(first),text(other),raw(first));
   s=await decide(s,'a','block');
   const copy=site('🎬 银河星空新版资源站（2）','c');
@@ -26,7 +27,7 @@ test('either a mostly similar label or canonical address triggers review even ac
   s=await refresh(s,json(renamed),text(other),raw(copy,site('遥远世界','d')));
   assert.deepEqual(names(s),[other.name]);
   assert.equal(get(s,'a').state,'blocked');assert.match(get(s,'a').reason,/网址/);
-  assert.equal(get(s,'c').state,'blocked');assert.match(get(s,'c').reason,/名称/);
+  assert.equal(get(s,'c').state,'pending');assert.match(get(s,'c').reason,/名称相似，网址不同/);
   assert.equal(get(s,'d').state,'pending');
   s=await decide(s,'c','allow');
   s=await refresh(JSON.parse(JSON.stringify(s)),json(renamed),text(other),raw(copy));
@@ -66,17 +67,45 @@ test('monitor parser rejects unhealthy rows; unsafe source URLs and fake formats
  assert.equal(parseSource(JSON.stringify({api_site:{a:first}})).rows.length,1);
 });
 
-test('false positive quarantine stays after rename, one release does not weaken original rule, adult rules also use names',async()=>{
-  const oldName=site('银河星空官方','c');
-  let s=await refresh(boot(),json(first),text(other),raw(oldName));
-  s=await decide(s,'c','allow');s=await decide(s,'a','block');assert.equal(get(s,'c').state,'blocked');
-  const alias={...oldName,name:'陌生名字'};
-  s=await refresh(s,json(other),text(other),raw(alias));assert.equal(get(s,'c').state,'blocked');
-  s=await decide(s,'c','allow');s=await refresh(s,json(first),text(other),raw(oldName));
-  assert.equal(get(s,'c').state,'accepted');assert.equal(get(s,'a').state,'blocked');
-  const adult=site('偏远小屋','f');s=await refresh(s,json(other),text(other),raw({...adult,tags:['成人']},site('偏远小屋采集站','g')));
-  assert.equal(get(s,'g').state,'adult');s=await decide(s,'g','allow');
-  assert.equal(get(s,'f').state,'adult');assert.equal(get(s,'g').state,'accepted');
+test('independent approvals survive new similar blocks, feed changes and later adult lookalikes',async()=>{
+  const copy=site('银河星空官方','c'), twin=site(first.name,'d');
+  let s=await refresh(boot(),json(first),text(other),raw(copy,twin));
+  s=await decide(s,'c','allow');s=await decide(s,'a','block');
+  assert.equal(get(s,'c').state,'accepted');assert.equal(get(s,'d').state,'pending');
+  assert.equal(get(s,'d').similar,true);
+  s=await decide(s,'d','block');assert.equal(get(s,'c').state,'accepted');
+  s=await refresh(s,json(other),text(other),raw({...copy,name:'陌生名字'}));
+  s=await refresh(JSON.parse(JSON.stringify(s)),json(first),text(other),raw(copy,twin));
+  assert.equal(get(s,'c').state,'accepted');assert.equal(get(s,'a').state,'blocked');assert.equal(get(s,'d').kind,'manual');
+  const adult=site('偏远小屋','f'), same=site('偏远小屋采集站','g');
+  s=await refresh(s,json(other),text(other),raw({...adult,tags:['成人']},same));
+  assert.equal(get(s,'g').state,'pending');assert(!get(s,'g').adult);assert(get(s,'g').similar);
+  s=await decide(s,'g','allow');assert.equal(get(s,'f').state,'adult');assert.equal(get(s,'g').state,'accepted');
+  s=await refresh(s,json(other),text(other),raw(adult,{...same,adult:true}));
+  assert.equal(get(s,'g').kind,'adult');
+});
+
+test('legacy name-only holds move to pending without publishing; explicit choices are scoped and reversible',async()=>{
+ const copy=site('银河星空官方','c'),more=site('银河星空资源','d');
+ let s=await refresh(boot(),json(first),text(other),raw(copy,more));
+ s=await decide(s,'a','block');const id=get(s,'c').id;
+ // Simulate a decision superseded by a name-only hold in an older build.
+ s.approved[id]=true;s.holds[id]=[s.blocks[get(s,'a').id].token];
+ assert.equal(get(s,'c').state,'pending');assert.equal(get(s,'c').similar,true);
+ const next=await refresh(s,json(first),text(other),raw(copy,more));assert.equal(next.text,s.text);
+ const allowed=await decide(next,'c','allow');assert.equal(get(allowed,'c').state,'accepted');assert.equal(get(allowed,'d').state,'pending');
+ assert.equal((await restore(allowed)).text,s.text);
+ const denied=await decide(allowed,'d','block');assert.equal(get(denied,'c').state,'accepted');assert.equal(get(denied,'d').kind,'manual');
+});
+
+test('temporary exclusion and manual adult labels also hint without cascading to unrelated URLs',async()=>{
+ const copy=site('银河星空官方','c');
+ const s=await refresh(boot(),json(first),text(other),raw(copy));
+ const paused=await decide(s,'a','pause');assert(get(paused,'c').similar);assert.equal(get(paused,'c').kind,'pending');
+ const approved=await decide(paused,'c','allow');assert.equal(get(approved,'a').kind,'temporary');
+ const tagged=await apply(s,{action:'mark',ids:[get(s,'a').id],mark:true},900);
+ assert.equal(get(tagged,'a').kind,'adult');assert(get(tagged,'c').similar);assert.equal(get(tagged,'c').kind,'pending');
+ assert(!get(tagged,'c').adult);assert.equal(get(await decide(tagged,'a','allow'),'c').similar,false);
 });
 
 test('majority match also catches short three-character labels; cosmetic variants normalize',()=>{
@@ -105,7 +134,7 @@ test('filter off is a reversible view of every non-permanent target, even if new
  let s=await refresh(boot(),json(first),text(other),raw(adult,pending,alias));
  s=await decide(s,'a','block');s=await decide(s,'b','pause');
  const reasons=s=>['a','b','c','d','e'].map(k=>get(s,k).kind);
- assert.deepEqual(reasons(s),['manual','temporary','adult','pending','temporary']);
+ assert.deepEqual(reasons(s),['manual','temporary','adult','pending','pending']);
  assert.equal(names(s).length,0);
  s=await filter(s,false);assert.equal(names(s).length,4);
  assert.equal(get(s,'a').state,'blocked');assert.equal(get(s,'c').adult,true);
@@ -115,7 +144,7 @@ test('filter off is a reversible view of every non-permanent target, even if new
  const f=site('新天地','f');s=await refresh(s,json(first),text(other),raw(adult,pending,alias,f));
  assert.equal(get(s,'f').state,'accepted');assert.equal(names(s).length,5);
  s=await filter(JSON.parse(JSON.stringify(s)),true);
- assert.deepEqual(reasons(s),['manual','temporary','adult','pending','temporary']);
+ assert.deepEqual(reasons(s),['manual','temporary','adult','pending','pending']);
  assert.equal(get(s,'f').state,'pending');assert.equal(names(s).length,0);
  s=await decide(s,'c','allow');assert.equal(inspect(s).released[0].adult,true);
  s=await decide(s,'b','allow');assert.equal(names(s).length,2);
@@ -159,7 +188,7 @@ test('marking alone cannot undo a block, approve a new target, or disable a name
  const copy=site('银河星空官方','c'), fresh=site('白玉山','d');
  let s=await refresh(boot(),json(first),text(other),raw(copy,fresh,{...other,adult:true}));
  const mark=(key,value)=>apply(s,{action:'mark',ids:[get(s,key).id],mark:value},900+s.rev);
- s=await decide(s,'a','block');s=await mark('c',false);assert.equal(get(s,'c').kind,'temporary');
+ s=await decide(s,'a','block');s=await mark('c',false);assert.equal(get(s,'c').kind,'pending');
  s=await mark('d',true);assert.equal(get(s,'d').kind,'adult');
  s=await mark('d',false);assert.equal(get(s,'d').kind,'pending');
  s=await mark('b',false);assert.equal(get(s,'b').kind,'pending');assert(!get(s,'b').adult);
@@ -189,13 +218,13 @@ test('duplicate counts precede filters; first-seen survives renames, absence and
 });
 
 const restore=(s,action='undo')=>apply(JSON.parse(JSON.stringify(s)),{action},400+s.rev,()=>assert.fail('unexpected fetch'));
-test('one step reverts the entire review decision, including manual marks, exceptions and inferred holds',async()=>{
+test('one step reverts the entire review decision, including manual marks, exceptions and name warnings',async()=>{
  const copy=site('银河星空官方','c');
  let s=await refresh(boot(),json(first),text(other),raw(copy));
  assert.equal(inspect(s).undo,null);await assert.rejects(restore(s),/unavailable/);
  const a=get(s,'a').id,b=get(s,'b').id;
  const block=await apply(s,{action:'block',ids:[a,b,a],mark:true},301);
- assert.equal(block.count,0);assert.equal(get(block,'c').state,'blocked');
+ assert.equal(block.count,0);assert.equal(get(block,'c').state,'pending');
  assert.deepEqual(inspect(block).undo,{action:'block',items:2,at:301,redo:false,count:2,adult:true});
  const restored=await restore(block);assert.equal(restored.text,s.text);assert.deepEqual(inspect(restored).rows,inspect(s).rows);
  assert.deepEqual(restored.holds,s.holds);assert.equal(restored.rev,block.rev+1);assert.equal(restored.history[0].target,'block');
@@ -248,4 +277,113 @@ test('reversal keeps legacy dates unknown, previews filter changes and does not 
  assert(!JSON.stringify(renamed.undo).includes('example.org'));assert.equal((await restore(renamed)).sources[0].name,old.sources[0].name);
  const blocked=await decide(renamed,'b','block');assert.equal(inspect(blocked).undo.count,2);
  assert(!JSON.stringify(blocked.undo).includes('Demo 1'));assert.equal((await restore(blocked)).sources[0].name,'new');
+});
+
+test('applying a preview permutes only its slots, survives refresh, and is a single reversible step',async()=>{
+ const c=site('铜铃','c'),d=site('水杉','d'),e=site('帆船','e');
+ const data=[json(first,other,c),text(d),raw(e)];
+ let s=await refresh(boot(),...data);
+ s=await apply(s,{action:'allow',ids:['c','d','e'].map(code=>get(s,code).id)},240);
+ const before=inspect(s).released;
+ const sorted=await apply(s,{action:'reorder',positions:[5,1,3]},241);
+ assert.deepEqual(inspect(sorted).released,[before[4],before[1],before[0],before[3],before[2]]);
+ assert.deepEqual(names(sorted),[e.name,other.name,first.name,d.name,c.name]);
+ assert.equal(sorted.rev,s.rev+1);assert.equal(inspect(sorted).undo.items,3);
+ const undo=await restore(sorted);assert.equal(undo.text,s.text);
+ const redo=await restore(undo,'redo');assert.equal(redo.text,sorted.text);
+ const paused=await decide(redo,'b','pause');
+ const full=await apply(paused,{action:'reorder',positions:[4,3,2,1]},250);
+ assert.deepEqual(names(full),[c.name,d.name,first.name,e.name]);
+ const next=await refresh(JSON.parse(JSON.stringify(full)),json(c,other,first,site('新站','f')),text(d),raw(e));
+ assert.equal(next.text,full.text);assert.equal(get(next,'f').state,'pending');
+ const back=await decide(next,'b','allow');assert.deepEqual(names(back),[c.name,other.name,d.name,first.name,e.name]);
+ const append=await decide(back,'f','allow');assert.deepEqual(names(append),[...names(back),'新站']);
+ const moved=await apply(append,{action:'position',route:before[2].route,position:3},299);
+ assert.deepEqual(names(moved),[other.name,d.name,c.name,first.name,e.name,'新站']);
+});
+test('sorting keeps duplicate labels, colliding keys and relay identities bound to the same routes',async()=>{
+ const relay={...first,api:'https://relay.example.org/?url='+encodeURIComponent(first.api)};
+ const same={...other,key:first.key,name:first.name};
+ const s=await refresh(boot(),json(first),text(relay),raw(same));
+ const before=decodeFormat2(s.text);assert.equal(before.length,3);
+ const after=await apply(s,{action:'reorder',positions:[3,2,1]},400);
+ assert.deepEqual(decodeFormat2(after.text),before.reverse());
+ assert.deepEqual(after.approved,s.approved);assert.deepEqual(after.sources,s.sources);
+ assert.equal((await restore(after)).text,s.text);
+});
+test('invalid and unchanged sort requests cannot publish targets or replace the previous undo',async()=>{
+ const s=await refresh(boot(),json(first),text(other),raw(site('新站','c')));
+ const current=await apply(s,{action:'rename',route:inspect(s).released[0].route,name:'优先'},290);
+ for(const positions of [null,{},[],[1],[0,1],[1,1],[2,1,3],['2',1],[1.5,2],[2,3]]){
+   await assert.rejects(apply(current,{action:'reorder',positions},301),/Bad input/);
+ }
+ assert.equal(await apply(current,{action:'reorder',positions:[1,2]},302),current);
+ assert.equal(inspect(current).undo.action,'rename');assert.equal(get(current,'c').state,'pending');
+});
+
+test('an existing manual order and duplicate numbers remain intact until explicitly changed',async()=>{
+ const s=boot(),copy={...other,name:first.name};
+ s.order=['b.example.org/api','a.example.org/api'];
+ const old=await refresh(s,json(first),text(copy),raw(first));
+ assert.equal(inspect(old).released[0].api,other.api);
+ const swapped=await apply(old,{action:'reorder',positions:[2,1]},300);
+ assert.deepEqual(decodeFormat2(swapped.text),decodeFormat2(old.text).reverse());
+ assert.equal((await restore(swapped)).text,old.text);
+});
+
+const resource=(s,action,fields)=>apply(s,{action,...fields},600+s.rev,()=>assert.fail('resource writes must not fetch'));
+test('manual resources need no feeds, honor review, survive refresh, and can be edited, removed and restored',async()=>{
+ let s=await resource(start(10),'addResource',{...first,detail:''});
+ assert.equal(s.sources.length,0);assert.equal(s.count,0);assert.equal(get(s,'a').kind,'pending');
+ assert.equal(inspect(s).stats.manual,1);assert.deepEqual(get(s,'a').sources,['manual']);
+ assert.equal((await restore(s)).text,'');assert.equal(inspect(await restore(s)).rows.length,0);
+ s=await decide(s,'a','allow');assert.deepEqual(names(s),[first.name]);
+ assert.equal(savedRoutes(s,[first.api]).length,1);
+ const second=await resource(s,'addResource',other);
+ const ready=await decide(second,'b','allow');
+ const edited=await resource(ready,'editResource',{previous:first.api,...first,name:'新名称',detail:'https://news.example.org/'});
+ assert.deepEqual(names(edited),['新名称',other.name]);assert.equal(inspect(edited).released[0].detail,'https://news.example.org/');
+ const removed=await resource(edited,'deleteResource',{previous:first.api});assert.deepEqual(names(removed),[other.name]);
+ assert.equal((await restore(removed)).text,edited.text);
+ const feed=await apply(edited,{action:'save',url:'https://feed.example.org/list',name:'feed'},800,async()=>json(first));
+ const updated=await apply(feed,{action:'refresh'},850,async()=>json(first));
+ assert.equal(inspect(updated).stats.duplicates,1);assert.deepEqual(names(updated),names(edited));
+ const manualOnly=await apply(updated,{action:'remove',id:feed.sources[0].id},900);assert.equal(manualOnly.text,edited.text);
+});
+test('edits overlay every duplicate without touching feed cache; new targets return to review; reset and undo work',async()=>{
+ const s=await refresh(boot(),json(first),text(other),raw(first));
+ const original=await apply(s,{action:'reorder',positions:[2,1]},300);
+ const fixed=site('正确名称','fixed');
+ const edited=await resource(original,'editResource',{previous:first.api,...fixed});
+ assert.deepEqual(edited.sources,original.sources);assert.deepEqual(names(edited),[other.name]);assert.equal(get(edited,'a'),undefined);
+ assert.equal(inspect(edited).stats.duplicates,1);assert.equal(get(edited,'fixed').kind,'pending');
+ assert.throws(()=>savedRoutes(edited,[first.api]));assert.equal(savedRoutes(edited,[fixed.api]).length,1);
+ assert.equal((await restore(edited)).text,original.text);
+ const allow=await decide(edited,'fixed','allow');assert.deepEqual(names(allow),[other.name,fixed.name]);
+ const synced=await refresh(JSON.parse(JSON.stringify(allow)),json(first),text(other),raw(first));assert.equal(synced.text,allow.text);
+ const reset=await resource(synced,'resetResource',{previous:fixed.api});assert.equal(reset.text,original.text);
+ assert.equal((await restore(reset)).text,allow.text);
+});
+test('manual edits cannot evade a permanent block or adult detection, add a duplicate or link to an unsafe address',async()=>{
+ const s=await refresh(boot(),json(first),text(other),raw(first));
+ const blocked=await decide(s,'a','block');const fixed=site('新地址','fixed');
+ const edited=await resource(blocked,'editResource',{previous:first.api,...fixed});
+ assert.equal(get(edited,'fixed').kind,'pending');assert(get(edited,'a').permanent);assert.deepEqual(names(edited),[other.name]);
+ const adult=await resource(s,'addResource',site('成人标记','adult'));assert.equal(get(adult,'adult').kind,'adult');
+ const copy=await resource(blocked,'addResource',site('银河星空官方','copy'));assert.equal(get(copy,'copy').kind,'pending');
+ for(const fields of [first,{...first,api:first.api.slice(0,-1)},{...fixed,api:'http://a.example.org/api'},
+    {...fixed,detail:'https://127.0.0.1'},{...fixed,api:'https://u:p@invalid'},{...fixed,name:'<bad>'}]){
+   await assert.rejects(resource(s,'addResource',fields));
+ }
+ await assert.rejects(resource(s,'editResource',{previous:first.api,...other}));
+ await assert.rejects(resource(s,'deleteResource',{previous:first.api}));
+ await assert.rejects(resource(s,'resetResource',{previous:first.api}));
+});
+
+test('editing a detail does not turn a manual label into an automatic adult rule',async()=>{
+ const manual=await resource(start(5),'addResource',first);
+ const marked=await apply(manual,{action:'mark',ids:[get(manual,'a').id],mark:true},100);
+ const edited=await resource(marked,'editResource',{previous:first.api,...first,detail:'https://page.example.org'});
+ const reset=await apply(edited,{action:'mark',ids:[get(edited,'a').id],mark:null},200);
+ assert.equal(get(reset,'a').state,'pending');assert(!get(reset,'a').adult);
 });

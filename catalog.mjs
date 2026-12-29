@@ -74,9 +74,18 @@ export function parseSource(body) {
   requireValue(rows.length);return {rows,format,skipped:items.length-rows.length};
 }
 const active=s=>s.sources.filter(x=>x.enabled);
-function entries(s){
-  const rows=active(s).flatMap(src=>src.rows.map(row=>({...row,source:src.id})));
-  if(s.seed)rows.push(...s.seed.map(row=>({...row,source:'0'})));
+const manualRows=s=>Object.values(s.manual||{}).sort((a,b)=>a.rank-b.rank);
+function effective(s,row){
+  if(!s.overrides)return row;
+  const origin=identity(row.api),override=s.overrides[origin];
+  return {...row,...override,origin,corrected:Boolean(override)};
+}
+// Local entries take precedence over a matching feed. Never modify the cached
+// feed itself: a future refresh must not erase a correction or prevent reset.
+export function entries(s){
+  const rows=manualRows(s).map(row=>({...row,source:'manual'}));
+  for(const src of active(s))for(const row of src.rows)rows.push({...effective(s,row),source:src.id});
+  for(const row of s.seed||[])rows.push({...effective(s,row),source:'0'});
   return rows;
 }
 // Zero means a legacy entry whose actual date was never recorded, not the last refresh.
@@ -86,6 +95,8 @@ function rememberDates(s,now){
     s.firstSeen.routes[identity(r.api)]??=now;
     s.firstSeen.targets[target(r.api)]??=now;
   };
+  for(const r of manualRows(s))add(r);
+  for(const r of Object.values(s.overrides||{}))add(r);
   for(const r of s.seed||[])add(r);
   for(const x of s.sources)for(const r of x.rows)add(r);
 }
@@ -114,41 +125,53 @@ function classify(s){
   // Keep missing blocked targets manageable, but never feed inferred similarities back as rules.
   for(const {id,names} of excluded)if(!groups.has(id))groups.set(id,{id,names,sources:[],apis:[],links:[]});
   for(const [id,names] of Object.entries(s.paused||{}))if(!groups.has(id))groups.set(id,{id,names,sources:[],apis:[],links:[]});
+  // Temporary and manual adult decisions are also useful references, but
+  // only the selected target gets their actual status and content label.
+  const hintsOnly=Object.entries(s.paused||{}).map(([id,names])=>({id,names}));
+  for(const [id,mark] of Object.entries(s.marks||{})){
+    if(mark.adult&&groups.has(id)&&!s.exceptions[id]?.includes(mark.token))hintsOnly.push(groups.get(id));
+  }
   const result=[];
   for(const row of groups.values()){
     const manual=s.marks?.[row.id],mark=manual?.adult??null;
     const hits=[];let adult=mark===true;
     if(adult&&!s.exceptions[row.id]?.includes(manual.token))
       hits.push({type:'adult',token:manual.token,exact:true,reason:'人工标记'});
+    // A different URL gets a review hint, never a denial or an adult label.
+    // Old builds recorded inferred holds even on previously approved URLs.
+    // Keep those unpublished until an explicit review clears the legacy hold.
+    const hints=[];
     for(const rule of excluded){
       if(rule.type==='adult' && mark===false)continue;
-      const same=rule.id===row.id;
-      const previous=s.holds[row.id]?.includes(rule.token); if(!same&&!previous&&!rule.names.some(n=>row.names.some(m=>similar(m,n))))continue;
-      if(rule.type==='adult')adult=true; // A release changes access, not the content label.
-      if(s.exceptions[row.id]?.includes(rule.token))continue;
-      hits.push({token:rule.token,type:rule.type,exact:same,reason:(same?'网址一致':previous?'名称相似 · 已拦截网址':'名称相似')+' · '+rule.names[0]});
+      const except=s.exceptions[row.id]?.includes(rule.token);
+      if(rule.id!==row.id){
+        const held=s.holds[row.id]?.includes(rule.token);
+        if(except||(!held&&s.approved[row.id]))continue;
+        if(held||rule.names.some(n=>row.names.some(m=>similar(m,n))))hints.push(rule.names[0]);
+        continue;
+      }
+      if(rule.type==='adult')adult=true;
+      if(!except)hits.push({token:rule.token,type:rule.type,exact:true,reason:'网址一致 · '+rule.names[0]});
     }
-    hits.sort((a,b)=>Number(b.exact)-Number(a.exact));
-    // A direct manual block follows all aliases of the same target. Similar names
-    // are quarantined, not promoted to new permanent blocking rules.
     const permanent=Boolean(s.blocks[row.id]), paused=Boolean(s.paused?.[row.id]);
     const adultHit=hits.some(h=>h.type==='adult');
-    const kind=permanent?'manual':paused?'temporary':adultHit?'adult':hits.length?'temporary':s.approved[row.id]?'accepted':'pending';
+    const kind=permanent?'manual':paused?'temporary':adultHit?'adult':s.approved[row.id]&&!hints.length?'accepted':'pending';
     const auto=!s.adult && !permanent && kind!=='accepted';
     const state=auto?'accepted':['manual','temporary'].includes(kind)?'blocked':kind;
     const reasons=hits.slice(0,3).map(h=>(h.type==='adult'?'成人网址 · ':'手动屏蔽规则 · ')+h.reason);
     if(paused)reasons.unshift('已手动暂时屏蔽，放行后解除');
+    if(kind==='pending')for(const other of hintsOnly){
+      if(other.id!==row.id&&other.names.some(n=>row.names.some(m=>similar(m,n))))hints.push(other.names[0]);
+    }
+    const near=kind==='pending'&&hints.length>0;
+    if(near)reasons.push('名称相似，网址不同 · 请单独审核（参考：'+unique(hints).slice(0,3).join('、')+'）');
     if(!row.apis.length && !permanent && !paused && (state==='accepted'||!hits.length))continue;
-    result.push({...row,added:s.firstSeen?.targets[row.id]??0,state,kind,permanent,paused,adult,mark,auto,hits,reason:reasons.join('；')});
+    result.push({...row,added:s.firstSeen?.targets[row.id]??0,state,kind,permanent,paused,adult,mark,auto,similar:near,hits,reason:reasons.join('；')});
   }
   return result;
 }
 function rebuild(s,now){
   const decisions=classify(s);
-  for(const r of decisions){
-    const inferred=r.hits.filter(h=>!h.exact).map(h=>h.token);
-    if(inferred.length)s.holds[r.id]=unique([...(s.holds[r.id]||[]),...inferred]);
-  }
   const allowed=new Set(decisions.filter(r=>r.state==='accepted').map(r=>r.id));
   const paths=new Set(),routes=[];let duplicates=0;
   for(const {api,name,detail,key} of entries(s)){
@@ -158,6 +181,8 @@ function rebuild(s,now){
     paths.add(addr);
     routes.push({key,api,detail,name:s.renames?.[addr]||name,addr});
   }
+  // Legacy order assigned keys and duplicate labels. Keep that baseline stable;
+  // new sorting is applied after naming, for both subscription formats.
   const order=new Map((s.order||[]).map((id,i)=>[id,i]));
   if(order.size)routes.sort((a,b)=>(order.get(a.addr)??Infinity)-(order.get(b.addr)??Infinity));
   const sites=Object.create(null);
@@ -168,13 +193,13 @@ function rebuild(s,now){
   }
   for(const {key,api,detail,name} of routes){
     // Integer property keys otherwise jump ahead of the explicit subscription order.
-    let id=order.size && /^(0|[1-9]\d{0,9})$/.test(key)?'site_'+key:key;
+    let id=(order.size||s.outputOrder?.length) && /^(0|[1-9]\d{0,9})$/.test(key)?'site_'+key:key;
     if(id in sites && s.routeKeys[identity(api)] && !(s.routeKeys[identity(api)] in sites))id=s.routeKeys[identity(api)];
     for(let i=1;id in sites;i++)id=`site_${i}_${key.slice(0,114)}`;
     sites[id]={name,api,detail};
   }
   requireValue(paths.size<=200 && encoder.encode(JSON.stringify(sites)).length<=24000,'capacity');
-  const result=paths.size?formatSites(sites):{text:'',count:0};
+  const result=paths.size?formatSites(sites,s.outputOrder):{text:'',count:0};
   if(result.text){
     requireValue(result.text.length<=32768,'capacity');
     const decoded=decodeFormat2(result.text);
@@ -199,7 +224,10 @@ function rememberFlag(s,row){
 async function fetchSource(x){return download(sourceUrl(x.url),'application/json, text/plain, */*')}
 async function readSource(s,x,now,read){
   const parsed=parseSource(await read(x));
-  for(const row of parsed.rows)rememberFlag(s,row);
+  for(const row of parsed.rows){
+    rememberFlag(s,row);
+    if(row.adult&&s.overrides?.[identity(row.api)])rememberFlag(s,effective(s,row));
+  }
   // Some feeds omit website links. Preserve previously supplied HTTPS details from this feed only.
   if(parsed.format==='Moovie'){
     const known=new Map(x.rows.map(r=>[identity(r.api),r.detail]));
@@ -214,8 +242,58 @@ function released(s,rows,owners){
     return {route,id,name,api,detail,added:s.firstSeen?.routes[route]??0,sources:owners.get(route)||[],mark:row?.mark??null,alias:s.renames?.[route]||'',adult:Boolean(row?.adult),auto:Boolean(row?.auto)};
   });
 }
+const resourceActions=['addResource','editResource','deleteResource','resetResource'];
+function editResource(s,cmd){
+  const adding=cmd.action==='addResource',rows=entries(s);
+  const old=adding?null:rows.find(r=>r.api===cmd.previous);
+  requireValue(adding||old);
+  const manual=old?.source==='manual';
+  if(cmd.action==='deleteResource'){
+    requireValue(manual);delete s.manual[old.key];return;
+  }
+  let row;
+  if(cmd.action==='resetResource'){
+    requireValue(old.corrected&&!manual);delete s.overrides[old.origin];
+    row=entries(s).find(r=>r.origin===old.origin);requireValue(row);
+  }else{
+    requireValue(typeof cmd.name==='string'&&typeof cmd.api==='string'&&typeof cmd.detail==='string');
+    const api=cmd.api.trim(),url=sourceUrl(api),detail=cmd.detail.trim()||new URL(url).origin;
+    sourceUrl(detail);
+    const key=old?.key||'manual_'+crypto.randomUUID();
+    row=checkRow({key,name:cmd.name.trim(),api,detail},true);
+    const addr=identity(api);
+    if(!old||identity(old.api)!==addr)requireValue(!rows.some(r=>identity(r.api)===addr),'duplicate');
+    if(adding||manual){
+      const all=manualRows(s);requireValue(!adding||all.length<200,'capacity');
+      (s.manual??={})[key]={...row,rank:old?.rank??((all.at(-1)?.rank||0)+1)};
+    }else{
+      if(['api','name','detail'].every(k=>row[k]===old[k]))return;
+      (s.overrides??={})[old.origin||identity(old.api)]={name:row.name,api,detail};
+    }
+  }
+  // Access decisions and manual labels belong to the canonical target, never
+  // to a similar name or an unrelated URL entered while correcting a typo.
+  if(cmd.action!=='resetResource')rememberFlag(s,{...row,adult:flagged(row)});
+  if(old&&identity(old.api)!==identity(row.api)){
+    const prev=identity(old.api),next=identity(row.api);
+    const order=s.outputOrder?.length?s.outputOrder:(s.order||[]);
+    if(order.includes(prev))s.outputOrder=order.filter(addr=>addr!==next).map(addr=>addr===prev?next:addr);
+  }
+}
 function editRoute(s,cmd){
   const ids=(s.text?decodeFormat2(s.text):[]).map(r=>identity(r.api));
+  if(cmd.action==='reorder'){
+    // Positions refer to this exact published revision. Only rearrange the
+    // selected slots; omitted (filtered-out) sites stay at the same indices.
+    const {positions}=cmd;
+    requireValue(Array.isArray(positions)&&positions.length>=2&&positions.length<=ids.length&&
+      positions.every(n=>Number.isInteger(n)&&n>=1&&n<=ids.length)&&new Set(positions).size===positions.length);
+    const slots=[...positions].sort((a,b)=>a-b);
+    if(slots.every((n,i)=>n===positions[i]))return;
+    const ordered=positions.map(n=>ids[n-1]);
+    slots.forEach((n,i)=>ids[n-1]=ordered[i]);
+    return saveOrder(s,ids);
+  }
   const i=ids.indexOf(cmd.route);requireValue(i>=0);
   if(cmd.action==='rename'){
     requireValue(typeof cmd.name==='string' && cmd.name.length<=80 && !/[<>\x00-\x1f\x7f]/.test(cmd.name));
@@ -224,10 +302,15 @@ function editRoute(s,cmd){
     return;
   }
   requireValue(Number.isInteger(cmd.position)&&cmd.position>=1&&cmd.position<=ids.length);
+  if(i===cmd.position-1)return;
   ids.splice(i,1);ids.splice(cmd.position-1,0,cmd.route);
-  // Replace only visible slots; a temporarily hidden or missing route keeps its slot.
-  const activeIds=new Set(ids),slots=unique([...(s.order||[]),...ids]);let j=0;
-  s.order=slots.map(id=>activeIds.has(id)?ids[j++]:id);
+  saveOrder(s,ids);
+}
+function saveOrder(s,ids){
+  // Previously positioned sites that are now blocked or missing retain their slots.
+  const previous=s.outputOrder?.length?s.outputOrder:(s.order||[]);
+  const activeIds=new Set(ids),slots=unique([...previous,...ids]);let j=0;
+  s.outputOrder=slots.map(id=>activeIds.has(id)?ids[j++]:id);
 }
 function decide(s,cmd){
   requireValue(Array.isArray(cmd.ids)&&cmd.ids.length>0&&cmd.ids.length<=200);
@@ -257,7 +340,7 @@ function decide(s,cmd){
     if(cmd.action==='block'){
       s.blocks[id]={names:r.names,token:crypto.randomUUID()};delete s.approved[id];delete s.exceptions[id];
     }else{
-      // A false-positive release covers this target and only rules currently seen by the reviewer.
+      // Approval is scoped to this target. Future exact adult evidence can still require review.
       delete s.blocks[id];delete s.holds[id];s.approved[id]=true;
       s.exceptions[id]=unique([...(s.exceptions[id]||[]),...r.hits.filter(h=>!(h.exact&&h.type==='blocked')).map(h=>h.token)]);
     }
@@ -270,9 +353,11 @@ export async function testSource(url,read=fetchSource){
 // checkpoint auth, history, revisions, health timestamps or the encoded output.
 function inverse(before,after,action){
   const patch={},same=(a,b)=>a===b||JSON.stringify(a)===JSON.stringify(b);
-  for(const key of ['adult','period','next','seed','order']){
-    const previous=key==='order'?(before.order||[]):before[key];
-    if(!same(previous,key==='order'?(after.order||[]):after[key]))patch[key]=previous;
+  for(const key of ['adult','period','next','seed']){
+    if(!same(before[key],after[key]))patch[key]=before[key];
+  }
+  for(const key of ['order','outputOrder']){
+    if(!same(before[key]||[],after[key]||[]))patch[key]=before[key]||[];
   }
   // Reference unchanged feeds by ID. Retain a full feed only for a deletion;
   // a name change, for example, does not need another copy of its cached rows.
@@ -291,8 +376,8 @@ function inverse(before,after,action){
   }
   // Map values are never null. A null entry removes a key added by this edit,
   // including an inferred hold, a new first-seen date or an adult rule token.
-  for(const name of ['approved','blocks','flags','holds','paused','marks','exceptions','renames','routes','targets']){
-    if(!sourceEdit&&['flags','routes','targets'].includes(name))continue;
+  for(const name of ['approved','blocks','flags','holds','paused','marks','exceptions','renames','routes','targets','manual','overrides']){
+    if(!sourceEdit&&!resourceActions.includes(action)&&['flags','routes','targets'].includes(name))continue;
     const prev=decisionMap(before,name)||{},next=decisionMap(after,name)||{};
     for(const id of new Set([...Object.keys(prev),...Object.keys(next)])){
       if(!same(prev[id],next[id]))(patch.entries??=[]).push([name,id,prev[id]??null]);
@@ -379,9 +464,11 @@ export async function apply(old,cmd,now,read=fetchSource){
     case 'settings':
       requireValue(typeof cmd.adult==='boolean'&&periods.includes(cmd.period));s.adult=cmd.adult;
       if(s.period!==cmd.period){s.period=cmd.period;s.next=s.period?Math.ceil((now+s.period)/900)*900:0;}break;
-    case 'rename': case 'position':editRoute(s,cmd);break;
+    case 'rename': case 'position': case 'reorder':editRoute(s,cmd);break;
     case 'mark': case 'pause': case 'block': case 'allow':decide(s,cmd);break;
-    default: throw Error('Bad action');
+    default:
+      if(!resourceActions.includes(cmd.action))throw Error('Bad action');
+      editResource(s,cmd);
   }
   // Only legacy stores can have a seed. Never populate one on a new installation.
   if(!restoring && s.seed && active(s).filter(r=>['1','2'].includes(r.id)).every(r=>r.last))s.seed=null;
@@ -394,7 +481,8 @@ export async function apply(old,cmd,now,read=fetchSource){
     const action=restoring?old.undo.action:cmd.action;
     const patch=inverse(old,s,action);
     if(!Object.keys(patch).length)return old;
-    const items=restoring?old.undo.items:['allow','block','pause','mark'].includes(action)?unique(cmd.ids).length:1;
+    const items=restoring?old.undo.items:action==='reorder'?cmd.positions.length:
+      ['allow','block','pause','mark'].includes(action)?unique(cmd.ids).length:1;
     s.undo={action,items,at:now,redo:cmd.action==='undo',count:old.count,adult:old.adult,patch};
     if(restoring)event.target=action;
   }
@@ -413,18 +501,25 @@ export function inspect(s){
     if(!ids.includes(id))ids.push(id);
     owners.set(route,ids);return duplicate;
   }
+  const manual=manualRows(s);
+  if(manual.length)stats.manual=manual.length;
+  for(const row of manual)add(row.api,'manual');
   // Count duplicates before applying policy; a blocked copy is still a duplicate.
   const sources=s.sources.map(({rows,...x})=>{
     let duplicates=0;
     if(x.enabled){
       stats.raw+=rows.length+x.skipped;stats.skipped+=x.skipped;
-      for(const r of rows)if(add(r.api,x.id))duplicates++;
+      for(const r of rows)if(add(effective(s,r).api,x.id))duplicates++;
       stats.duplicates+=duplicates;
     }
     return {...x,added:x.added||0,count:rows.length,duplicates};
   });
-  for(const r of s.seed||[])if(!add(r.api,'0'))stats.seed++;
+  for(const r of s.seed||[])if(!add(effective(s,r).api,'0'))stats.seed++;
   stats.unique=owners.size;stats.excluded=owners.size-s.count;
+  const editable=new Map();
+  for(const r of entries(s))if(!editable.has(r.api))editable.set(r.api,{
+    name:r.name,api:r.api,detail:r.detail,manual:r.source==='manual',corrected:Boolean(r.corrected)
+  });
   return {rev:s.rev,undo:undoInfo(s.undo),period:s.period,next:s.next,adult:s.adult,count:s.count,stats,duplicates:stats.duplicates,changed:s.changed,history:s.history,
-    sources,rows:rows.map(({hits,...row})=>row),released:released(s,rows,owners)};
+    sources,editable:[...editable.values()],rows:rows.map(({hits,...row})=>row),released:released(s,rows,owners)};
 }

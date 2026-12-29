@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {timingSafeEqual} from 'node:crypto';
 import worker, {CatalogStore} from './managed.mjs';
-import {pack} from './worker.mjs';
+import {pack,decodeFormat2} from './worker.mjs';
 import {start} from './catalog.mjs';
 crypto.subtle.timingSafeEqual??=timingSafeEqual;
 const base='https://local.invalid';
@@ -197,4 +197,44 @@ test('undo is private, revision-checked, durable across object restarts and upda
  assert.equal((await post({action:'undo',rev:3},cookie)).status,409);
  assert.equal((await write({action:'redo',rev:4})).count,0);assert.equal(reads,1);
  assert(!/UniqueList|hidden\.example|demo\.example/.test(await (await call('/status',{Authorization:'Bearer '+env.STATUS_KEY})).text()));
+});
+
+test('admin applies displayed order with a single revision to Base58 and TVBox, never from stale tabs',async t=>{
+ const {env,post,login,call,sub}=fixture(true),c=await login();
+ const rows=[row,{key:'123',name:'Second',api:'https://second.example.org/api'},
+   {key:'third',name:'Third',api:'https://third.example.org/api'}];
+ t.mock.method(globalThis,'fetch',async()=>Response.json({version:1,sources:rows}));
+ const write=async cmd=>{const r=await post(cmd,c);assert.equal(r.status,200);return r.json()};
+ const feed=await write({action:'save',name:'Feed',url:'https://feed.example.org/list',rev:0});
+ const initial=await write({action:'allow',ids:feed.rows.map(r=>r.id),rev:feed.rev});
+ const before=await (await call(sub)).text(),tv='/tvbox/'+env.SUB_KEY;
+ const command={action:'reorder',positions:[3,2,1],rev:initial.rev};
+ assert.equal((await post(command)).status,401);
+ assert.equal((await post({...command,positions:[2,2]},c)).status,422);
+ const sorted=await write(command);assert.equal((await post(command,c)).status,409);
+ const expected=initial.released.map(x=>x.api).reverse();
+ assert.deepEqual(sorted.released.map(x=>x.api),expected);
+ assert.deepEqual(decodeFormat2(await (await call(sub)).text()).map(x=>x.api),expected);
+ assert.deepEqual((await (await call(tv)).json()).sites.map(x=>x.api),expected);
+ assert.equal((await (await call('/tvbox-list/'+env.SUB_KEY)).json()).urls[0].url,base+tv);
+ await write({action:'undo',rev:sorted.rev});assert.equal(await (await call(sub)).text(),before);
+});
+
+test('manual-only catalog is private, persists across restarts, and never needs an upstream',async t=>{
+ const {env,data,post,login,sub,call}=fixture(true);let reads=0;
+ t.mock.method(globalThis,'fetch',async()=>{reads++;throw Error('unexpected fetch')});
+ const add={action:'addResource',rev:0,...row};assert.equal((await post(add)).status,401);
+ const c=await login();const write=async body=>{const r=await post(body,c);assert.equal(r.status,200);return r.json()};
+ const pending=await write(add);assert.equal(pending.rows[0].kind,'pending');assert.equal((await call(sub)).status,503);
+ const live=await write({action:'allow',rev:1,ids:[pending.rows[0].id]});assert.equal(live.count,1);
+ const updated=await write({action:'editResource',rev:2,...row,name:'Edited',previous:row.api});
+ assert.equal(updated.released[0].name,'Edited');assert.equal((await post(add,c)).status,409);
+ const storage={get:async k=>structuredClone(data.get(k)),put:async(k,v)=>data.set(k,structuredClone(v))};
+ data.get('catalog').next=1;const store=new CatalogStore({storage},env);env.CATALOG.get=()=>store;
+ assert.equal((await write({action:'state'})).editable[0].manual,true);
+ assert.equal(decodeFormat2(await (await call(sub)).text())[0].name,'Edited');
+ assert.equal((await (await call('/tvbox/'+env.SUB_KEY)).json()).sites[0].name,'Edited');
+ const report=await (await call('/status',{Authorization:'Bearer '+env.STATUS_KEY,'X-Service-Features':'multi-v1'})).json();
+ assert.equal(report.state,'ok');assert.deepEqual(report.multi,{inputs:[],cached:0,manual:true});
+ await worker.scheduled({scheduledTime:Date.now()},env);assert.equal(reads,0);
 });
