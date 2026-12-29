@@ -100,19 +100,46 @@ function rememberDates(s,now){
   for(const r of s.seed||[])add(r);
   for(const x of s.sources)for(const r of x.rows)add(r);
 }
+// Historical route IDs have no scheme and no trailing slash. Recognize only
+// the root gateway form accepted by relayTarget, even for a missing source.
+function savedDestination(route){
+  const match=/^[^/?]+\?url=([^&]+)$/.exec(route);
+  return match?identity(new URLSearchParams(route.slice(route.indexOf('?')+1)).get('url')):route;
+}
+// Old decisions used the unwrapped target. Give each previously seen route its
+// own copy before applying new edits or discovering any new routes. Inspection
+// alone must not mutate the stored catalog or consume an old undo.
+function byRoute(s){
+  if(s.reviewByRoute)return s;
+  const view={...s,reviewByRoute:true};
+  const known=new Set(Object.keys(s.firstSeen?.routes||{}));
+  for(const r of entries(s))known.add(identity(r.api));
+  for(const feed of s.sources)for(const r of feed.rows)known.add(identity(r.api));
+  for(const route of known){
+    const original=savedDestination(route);
+    if(original===route)continue;
+    for(const key of ['approved','blocks','paused','marks','holds','exceptions']){
+      if(s[key]?.[original]===undefined)continue;
+      if(view[key]===s[key])view[key]={...s[key]};
+      view[key][route]=s[key][original];
+      // A relay-only site never had a direct link to approve.
+      if(!known.has(original))delete view[key][original];
+    }
+  }
+  return view;
+}
 function group(s){
   const byId=new Map();
   for(const r of entries(s)){
-    const id=target(r.api);
-    if(!byId.has(id))byId.set(id,{id,names:[],sources:[],apis:[],links:[]});
+    // Use exactly the same identity as delivery and deduplication. Keep aliases
+    // together, but never put the direct URL and a gateway in the same review row.
+    const id=identity(r.api);
+    if(!byId.has(id))byId.set(id,{id,names:[],sources:[],apis:[r.api],links:[]});
     const row=byId.get(id);
     if(!row.names.includes(r.name))row.names.push(r.name);
     if(!row.sources.includes(r.source))row.sources.push(r.source);
-    const api=row.apis.find(api=>identity(api)===identity(r.api));
-    if(!api)row.apis.push(r.api);
-    // Preserve the actual endpoints rather than linking to a normalized grouping key.
-    if(!row.links.some(link=>link.api===(api||r.api) && endpoint(link.detail).href===endpoint(r.detail).href))
-      row.links.push({api:api||r.api,detail:r.detail});
+    if(!row.links.some(link=>endpoint(link.detail).href===endpoint(r.detail).href))
+      row.links.push({api:row.apis[0],detail:r.detail});
   }
   return byId;
 }
@@ -123,7 +150,11 @@ function rules(s){
 function classify(s){
   const groups=group(s), excluded=rules(s);
   // Keep missing blocked targets manageable, but never feed inferred similarities back as rules.
-  for(const {id,names} of excluded)if(!groups.has(id))groups.set(id,{id,names,sources:[],apis:[],links:[]});
+  const targets=new Set([...groups.keys()].map(savedDestination));
+  for(const {id,names,type} of excluded){
+    if(groups.has(id)||(type==='adult'&&targets.has(id)))continue;
+    groups.set(id,{id,names,sources:[],apis:[],links:[]});
+  }
   for(const [id,names] of Object.entries(s.paused||{}))if(!groups.has(id))groups.set(id,{id,names,sources:[],apis:[],links:[]});
   // Temporary and manual adult decisions are also useful references, but
   // only the selected target gets their actual status and content label.
@@ -133,6 +164,9 @@ function classify(s){
   }
   const result=[];
   for(const row of groups.values()){
+    // Feed evidence is about the content. It still applies through a relay,
+    // but a human approval or manual label is specific to the selected link.
+    const destination=savedDestination(row.id);
     const manual=s.marks?.[row.id],mark=manual?.adult??null;
     const hits=[];let adult=mark===true;
     if(adult&&!s.exceptions[row.id]?.includes(manual.token))
@@ -144,7 +178,7 @@ function classify(s){
     for(const rule of excluded){
       if(rule.type==='adult' && mark===false)continue;
       const except=s.exceptions[row.id]?.includes(rule.token);
-      if(rule.id!==row.id){
+      if(rule.id!==(rule.type==='adult'?destination:row.id)){
         const held=s.holds[row.id]?.includes(rule.token);
         if(except||(!held&&s.approved[row.id]))continue;
         if(held||rule.names.some(n=>row.names.some(m=>similar(m,n))))hints.push(rule.names[0]);
@@ -166,7 +200,7 @@ function classify(s){
     const near=kind==='pending'&&hints.length>0;
     if(near)reasons.push('名称相似，网址不同 · 请单独审核（参考：'+unique(hints).slice(0,3).join('、')+'）');
     if(!row.apis.length && !permanent && !paused && (state==='accepted'||!hits.length))continue;
-    result.push({...row,added:s.firstSeen?.targets[row.id]??0,state,kind,permanent,paused,adult,mark,auto,similar:near,hits,reason:reasons.join('；')});
+    result.push({...row,relay:destination!==row.id,added:s.firstSeen?.routes[row.id]??0,state,kind,permanent,paused,adult,mark,auto,similar:near,hits,reason:reasons.join('；')});
   }
   return result;
 }
@@ -175,8 +209,8 @@ function rebuild(s,now){
   const allowed=new Set(decisions.filter(r=>r.state==='accepted').map(r=>r.id));
   const paths=new Set(),routes=[];let duplicates=0;
   for(const {api,name,detail,key} of entries(s)){
-    if(!allowed.has(target(api)))continue;
     const addr=identity(api);
+    if(!allowed.has(addr))continue;
     if(paths.has(addr)){duplicates++;continue;}
     paths.add(addr);
     routes.push({key,api,detail,name:s.renames?.[addr]||name,addr});
@@ -213,7 +247,7 @@ function rebuild(s,now){
 function makeSource(id,name,url){return {id,name,url,enabled:true,rows:[],format:'',skipped:0,error:null,last:0,attempt:0}}
 export function start(now){
   return {rev:0,period:28800,next:(Math.floor(now/28800)+1)*28800,adult:true,history:[],seed:null,text:'',
-    sources:[],count:0,duplicates:0,approved:{},blocks:{},flags:{},exceptions:{},holds:{},
+    reviewByRoute:true,sources:[],count:0,duplicates:0,approved:{},blocks:{},flags:{},exceptions:{},holds:{},
     firstSeen:{routes:{},targets:{}},scheduled:0,success:0,attempt:0,changed:0,failures:0};
 }
 function rememberFlag(s,row){
@@ -238,8 +272,8 @@ async function readSource(s,x,now,read){
 function released(s,rows,owners){
   const byId=new Map(rows.map(r=>[r.id,r]));
   return (s.text?decodeFormat2(s.text):[]).map(({name,api,detail})=>{
-    const route=identity(api),id=target(api),row=byId.get(id);
-    return {route,id,name,api,detail,added:s.firstSeen?.routes[route]??0,sources:owners.get(route)||[],mark:row?.mark??null,alias:s.renames?.[route]||'',adult:Boolean(row?.adult),auto:Boolean(row?.auto)};
+    const route=identity(api),row=byId.get(route);
+    return {route,id:route,name,api,detail,added:s.firstSeen?.routes[route]??0,sources:owners.get(route)||[],mark:row?.mark??null,alias:s.renames?.[route]||'',adult:Boolean(row?.adult),auto:Boolean(row?.auto)};
   });
 }
 const resourceActions=['addResource','editResource','deleteResource','resetResource'];
@@ -271,7 +305,7 @@ function editResource(s,cmd){
       (s.overrides??={})[old.origin||identity(old.api)]={name:row.name,api,detail};
     }
   }
-  // Access decisions and manual labels belong to the canonical target, never
+  // Access decisions and manual labels belong to the exact delivery route, never
   // to a similar name or an unrelated URL entered while correcting a typo.
   if(cmd.action!=='resetResource')rememberFlag(s,{...row,adult:flagged(row)});
   if(old&&identity(old.api)!==identity(row.api)){
@@ -340,7 +374,7 @@ function decide(s,cmd){
     if(cmd.action==='block'){
       s.blocks[id]={names:r.names,token:crypto.randomUUID()};delete s.approved[id];delete s.exceptions[id];
     }else{
-      // Approval is scoped to this target. Future exact adult evidence can still require review.
+      // Approval is scoped to this delivery link. Future exact adult evidence can still require review.
       delete s.blocks[id];delete s.holds[id];s.approved[id]=true;
       s.exceptions[id]=unique([...(s.exceptions[id]||[]),...r.hits.filter(h=>!(h.exact&&h.type==='blocked')).map(h=>h.token)]);
     }
@@ -415,9 +449,14 @@ function undoInfo(step){
 export async function apply(old,cmd,now,read=fetchSource){
   if(cmd.action==='tick'&&(!old.period||now<old.next||!active(old).length))return old;
   if(!old.firstSeen){old={...old};rememberDates(old,0);}
-  const s=structuredClone(old),x=s.sources.find(r=>r.id===cmd.id);
+  // A pre-upgrade undo must restore the old grouped decision before splitting
+  // it. Its inverse (redo) is then recorded as normal per-route changes.
+  const original=old;
+  old=byRoute(old);
   const sync=cmd.action==='refresh'||cmd.action==='tick';
   const restoring=cmd.action==='undo'||cmd.action==='redo';
+  let s=structuredClone(restoring?original:old);
+  const x=s.sources.find(r=>r.id===cmd.id);
   let ok=0,failed=0;
   switch(cmd.action){
     case 'tick':
@@ -436,7 +475,7 @@ export async function apply(old,cmd,now,read=fetchSource){
     }
     case 'undo':case 'redo':
       requireValue(s.undo && s.undo.redo===(cmd.action==='redo'),'unavailable');
-      restorePatch(s,s.undo.patch,now);break;
+      restorePatch(s,s.undo.patch,now);s=byRoute(s);break;
     case 'save': {
       const url=sourceUrl(cmd.url);requireValue(typeof cmd.name==='string' && cmd.name.trim() && cmd.name.length<=48);
       requireValue(!s.sources.some(r=>r!==x && r.url===url),'duplicate');
@@ -480,7 +519,7 @@ export async function apply(old,cmd,now,read=fetchSource){
   else {
     const action=restoring?old.undo.action:cmd.action;
     const patch=inverse(old,s,action);
-    if(!Object.keys(patch).length)return old;
+    if(!Object.keys(patch).length)return original;
     const items=restoring?old.undo.items:action==='reorder'?cmd.positions.length:
       ['allow','block','pause','mark'].includes(action)?unique(cmd.ids).length:1;
     s.undo={action,items,at:now,redo:cmd.action==='undo',count:old.count,adult:old.adult,patch};
@@ -493,6 +532,7 @@ export async function apply(old,cmd,now,read=fetchSource){
   return s;
 }
 export function inspect(s){
+  s=byRoute(s);
   const rows=classify(s),owners=new Map();
   const stats={raw:0,skipped:0,duplicates:0,unique:0,seed:0,excluded:0};
   function add(api,id){

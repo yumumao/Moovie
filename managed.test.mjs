@@ -238,3 +238,27 @@ test('manual-only catalog is private, persists across restarts, and never needs 
  assert.equal(report.state,'ok');assert.deepEqual(report.multi,{inputs:[],cached:0,manual:true});
  await worker.scheduled({scheduledTime:Date.now()},env);assert.equal(reads,0);
 });
+
+test('a single legacy blocked link selection survives restart and is the only Moovie and TVBox route',async()=>{
+ const relay={...row,key:'gateway',name:'Gateway',api:'https://relay.example.org/?url='+encodeURIComponent(row.api)};
+ for(const selected of [row,relay]){
+   const {env,data,post,login,call,sub}=fixture(),cookie=await login();
+   const old=data.get('catalog');delete old.reviewByRoute;
+   old.seed=[row,{...row,key:'alias',name:'Other name'},relay];old.approved={};old.count=0;old.text='';
+   old.blocks={'demo.example.org/api':{names:old.seed.map(r=>r.name),token:'legacy'}};
+   const state=async()=> (await post({action:'state'},cookie)).json();
+   const initial=await state();assert.equal(initial.rows.length,2);assert(!data.get('catalog').reviewByRoute);
+   const id=initial.rows.find(r=>r.apis.includes(selected.api)).id;
+   const result=await post({action:'allow',ids:[id],rev:initial.rev},cookie);assert.equal(result.status,200);
+   const storage={get:async k=>structuredClone(data.get(k)),put:async(k,v)=>data.set(k,structuredClone(v))};
+   env.CATALOG.get=()=>new CatalogStore({storage},env);
+   const next=await state();assert.equal(next.count,1);assert(next.rows.find(r=>r.id!==id).permanent);
+   assert.deepEqual(next.released.map(r=>r.route),[id]);
+   assert.deepEqual(decodeFormat2(await (await call(sub)).text()).map(r=>r.api),[selected.api]);
+   const sites='/tvbox/'+env.SUB_KEY,index='/tvbox-list/'+env.SUB_KEY;
+   assert.deepEqual((await (await call(sites)).json()).sites.map(r=>r.api),[selected.api]);
+   assert.equal((await (await call(index)).json()).urls[0].url,base+sites);
+   assert.equal((await post({action:'undo',rev:next.rev},cookie)).status,200);
+   for(const path of [sub,sites,index])assert.equal((await call(path)).status,503);
+ }
+});

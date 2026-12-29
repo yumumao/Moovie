@@ -35,13 +35,57 @@ test('same address stays blocked across feeds; similar names on distinct URLs ne
   assert.equal(names(s).length,2);
   assert(similar('极光森林','极光森木'));assert(!similar('电影资源','新闻资源'));
 });
-test('block remembers aliases through disappearance, direct and relay; no unfiltered fallback',async()=>{
- const relay={...first,key:'proxy',api:'https://relay.example.org/?url='+encodeURIComponent(first.api)};
- let s=await refresh(boot(),json(first),text(relay),raw(first));
- assert.equal(names(s).length,2);s=await decide(s,'a','block');assert.deepEqual(names(s),[]);
+const gateway={...first,name:'银河星空加速',key:'proxy',api:'https://relay.example.org/?url='+encodeURIComponent(first.api)};
+const alias={...first,name:'银河别名',api:first.api.slice(0,-1)};
+async function legacyPair(){
+ const s=await refresh(boot(),json(first),text(gateway),raw(alias));
+ // Snapshot from the target-based version, before any per-link decisions.
+ delete s.reviewByRoute;
+ s.blocks={'a.example.org/api':{names:[first.name,gateway.name,alias.name],token:'deny'}};
+ s.approved={};s.text='';s.count=0;
+ return s;
+}
+test('three names, two links: release either one from a legacy block; undo, retry and refresh stay exact',async()=>{
+ const old=await legacyPair(),before=structuredClone(old);
+ const {rows}=inspect(old);assert.equal(rows.length,2);assert(rows.every(r=>r.permanent&&r.apis.length===1));
+ assert.deepEqual(get(old,'a').names,[first.name,alias.name]);assert.deepEqual(get(old,'a').sources,['1','3']);
+ assert.deepEqual(get(old,'relay').names,[gateway.name]);assert.deepEqual(get(old,'relay').sources,['2']);
+ for(const [code,kept,api] of [['a','relay',first.api],['relay','a',gateway.api]]){
+   const one=await decide(old,code,'allow');
+   assert.deepEqual(decodeFormat2(one.text).map(r=>r.api),[api]);assert(get(one,kept).permanent);
+   const off=await filter(one,false);assert.equal(off.text,one.text);
+   assert.equal(inspect(one).stats.excluded,1);assert.equal(inspect(one).stats.duplicates,1);
+   const undo=await apply(one,{action:'undo'},502);assert.equal(undo.count,0);assert.deepEqual(inspect(undo).rows,rows);
+   const redo=await apply(undo,{action:'redo'},503);assert.equal(redo.text,one.text);
+   let reload=await refresh(JSON.parse(JSON.stringify(redo)),json(first),text(gateway),raw(alias));
+   assert.equal(reload.text,one.text);assert(get(reload,kept).permanent);
+   reload=await decide(reload,kept,'allow');assert.equal(reload.count,2);
+   reload=await decide(reload,code,'block');assert.equal(reload.count,1);assert.equal(get(reload,kept).state,'accepted');
+ }
+ assert.deepEqual(old,before);
+});
+test('legacy approval, adult exception, temporary block and pre-upgrade undo are preserved for known routes only',async()=>{
+ const old=await legacyPair(),id=get(old,'a').id;
+ old.flags[id]={names:[first.name],token:'flag'};old.marks={[id]:{adult:true,token:'adult'}};
+ old.undo={action:'block',items:1,redo:false,patch:{entries:[['blocks',id,null],['approved',id,true],['exceptions',id,['flag','adult']]]}};
+ const active=await apply(old,{action:'undo'},501);
+ assert.equal(active.count,2);assert(inspect(active).released.every(r=>r.adult));
+ const again=await apply(active,{action:'redo'},502);assert.equal(again.count,0);
+ const one=await decide(again,'relay','allow');assert.equal(one.count,1);assert(inspect(one).released[0].adult);
+ const paused={...old,approved:{[id]:true},blocks:{},paused:{[id]:[first.name]},exceptions:{[id]:['flag','adult']}};
+ const onePaused=await decide(paused,'a','allow');assert.equal(onePaused.count,1);assert.equal(get(onePaused,'relay').kind,'temporary');
+ const extra={...gateway,api:gateway.api.replace('relay.','alt.')};
+ const more=await refresh(onePaused,json(first),text(gateway),raw(extra));
+ assert.equal(more.count,1);assert.equal(get(more,'alt').kind,'adult');
+});
+test('a new relay is not approved by a direct link and selection survives disappearance and reappearance',async()=>{
+ let s=await refresh(boot(),json(first),text(gateway),raw(first));
+ assert.equal(s.count,1);assert.equal(get(s,'relay').state,'pending');
+ s=await apply(s,{action:'block',ids:inspect(s).rows.map(r=>r.id)},400);assert.equal(s.count,0);
  s=await refresh(s,json(other),text(other),raw(other));
- s=await refresh(s,json(first),text(relay),null);assert.deepEqual(names(s),[other.name]);
- s=await decide(s,'a','allow');assert.equal(names(s).length,3);
+ s=await decide(s,'a','allow');assert.deepEqual(names(s),[other.name]);
+ s=await refresh(s,json(first),text(gateway),null);assert.equal(s.count,2);assert(get(s,'relay').permanent);
+ s=await decide(s,'relay','allow');assert.equal(s.count,3);
 });
 test('manual decision persists, adult evidence beats old approvals, manual denies survive filtering off',async()=>{
  const c=site('未知站点','c');let s=await refresh(boot(),json(first),text(other),raw(c));
@@ -122,9 +166,10 @@ test('review keeps actual paired resource and website URLs for each route, never
  const relay={...first,key:'relay',api:'https://relay.example.org/?url='+encodeURIComponent(first.api)};
  const directory={...first,detail:'https://info.example.org/path?site=a&lang=zh'};
  let s=await refresh(boot(),json(first),text(relay),raw(first,directory));
- assert.deepEqual(get(s,'a').links,[{api:first.api,detail:first.detail},{api:relay.api,detail:first.detail},{api:first.api,detail:directory.detail}]);
- assert.equal(get(s,'a').apis.length,2);
- s=await decide(s,'a','block');assert.equal(get(s,'a').links.length,3);
+ assert.deepEqual(get(s,'a').links,[{api:first.api,detail:first.detail},{api:first.api,detail:directory.detail}]);
+ assert.deepEqual(get(s,'relay').links,[{api:relay.api,detail:first.detail}]);
+ assert.equal(get(s,'a').apis.length,1);
+ s=await decide(s,'a','block');assert.equal(get(s,'a').links.length,2);
  s=await refresh(s,json(other),text(other),raw(other));assert.deepEqual(get(s,'a').links,[]);
 });
 
@@ -151,7 +196,7 @@ test('filter off is a reversible view of every non-permanent target, even if new
 });
 test('released rows are exactly what the player sees; route aliases and ordering survive exclusions and refresh',async()=>{
  const relay={...first,key:'relay',api:'https://relay.example.org/?url='+encodeURIComponent(first.api)};
- let s=await refresh(boot(),json(first),text(other,relay),raw(first));
+ let s=await decide(await refresh(boot(),json(first),text(other,relay),raw(first)),'relay','allow');
  const list=()=>inspect(s).released;
  assert.deepEqual(list().map(r=>r.name),names(s));assert.equal(list().length,3);
  const id=list()[1].route;
@@ -164,8 +209,8 @@ test('released rows are exactly what the player sees; route aliases and ordering
  s=await refresh(JSON.parse(JSON.stringify(s)),json(first),text(other,relay),raw(first));
  s=await decide(s,'b','allow');assert.equal(list()[0].name,'我的频道');
  s=await edit('rename',{name:''});assert.equal(list()[0].name,other.name);
- s=await decide(s,'a','block');assert.equal(list().length,1);
- s=await filter(s,false);assert.equal(list().length,1);assert.equal(list()[0].route,id);
+ s=await decide(s,'a','block');assert.equal(list().length,2);assert.equal(get(s,'relay').state,'accepted');
+ s=await filter(s,false);assert.equal(list().length,2);assert.equal(list()[0].route,id);
 });
 
 test('adult labels may be set during a block and edited later without releasing it',async()=>{
@@ -304,7 +349,7 @@ test('applying a preview permutes only its slots, survives refresh, and is a sin
 test('sorting keeps duplicate labels, colliding keys and relay identities bound to the same routes',async()=>{
  const relay={...first,api:'https://relay.example.org/?url='+encodeURIComponent(first.api)};
  const same={...other,key:first.key,name:first.name};
- const s=await refresh(boot(),json(first),text(relay),raw(same));
+ const s=await decide(await refresh(boot(),json(first),text(relay),raw(same)),'relay','allow');
  const before=decodeFormat2(s.text);assert.equal(before.length,3);
  const after=await apply(s,{action:'reorder',positions:[3,2,1]},400);
  assert.deepEqual(decodeFormat2(after.text),before.reverse());
@@ -386,4 +431,18 @@ test('editing a detail does not turn a manual label into an automatic adult rule
  const edited=await resource(marked,'editResource',{previous:first.api,...first,detail:'https://page.example.org'});
  const reset=await apply(edited,{action:'mark',ids:[get(edited,'a').id],mark:null},200);
  assert.equal(get(reset,'a').state,'pending');assert(!get(reset,'a').adult);
+});
+
+test('old relay-only decisions do not implicitly approve a direct link first seen after upgrade',async()=>{
+ const s=await legacyPair();s.blocks={};s.approved={'a.example.org/api':true};
+ delete s.firstSeen.routes['a.example.org/api'];s.sources[0].rows=[];s.sources[2].rows=[];
+ assert.equal(get(s,'relay').state,'accepted');
+ const more=await refresh(s,json(first),text(gateway),raw(alias));
+ assert.equal(get(more,'a').state,'pending');assert.deepEqual(inspect(more).released.map(r=>r.api),[gateway.api]);
+});
+test('old missing relay remains blocked when only direct was released before it returned',async()=>{
+ const s=await legacyPair();s.sources[1].rows=[];
+ const one=await decide(s,'a','allow');assert.equal(one.count,1);assert(get(one,'relay').permanent);
+ const more=await refresh(one,json(first),text(gateway),raw(alias));
+ assert.equal(get(more,'relay').kind,'manual');assert.deepEqual(inspect(more).released.map(r=>r.api),[first.api]);
 });

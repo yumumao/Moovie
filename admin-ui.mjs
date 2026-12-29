@@ -32,7 +32,7 @@ export function page(nonce){return `<!doctype html><html lang="zh-CN"><head><met
 <section class="panel" id="sources"><div class="between"><h2>订阅来源</h2><div class="flex"><select id="feedSort" aria-label="来源列表排序"></select><button id="add">＋ 添加来源</button></div></div>
 <p class="line">按来源优先级合并。去重按接口线路计算，与屏蔽分开统计。更新失败时沿用该来源上次成功的清单。</p><div id="feeds"></div></section>
 <section class="panel" id="resources" hidden><div class="between"><h2>资源审核</h2><button id="reviewAdd">＋ 手动添加资源</button></div><p id="policy"></p>
-<p>点「放行此网址」只处理这一行；勾选多行后用「放行所选」批量处理。</p>
+<p>每行一个资源链接，直连和加速分开审核。单独放行不受勾选影响；批量放行只处理勾选的链接。</p>
 <div class="filters"><div class="flex"><input type="search" id="search" placeholder="搜索名称、接口或网站" aria-label="搜索名称、接口或网站"><select id="scope" aria-label="审核状态"><option value="pending">未人工审核</option><option value="similar">待审核 · 名称相似</option><option value="exclude">屏蔽情况 · 已排除</option><option value="adult">成人网址</option><option value="manual">手动屏蔽（永久）</option><option value="temporary">暂时屏蔽</option><option value="accepted">已放行</option><option value="all">全部资源</option></select><select id="from" aria-label="所属来源"></select><select id="rowSort" aria-label="审核列表排序"></select></div>
 <div class="between pick"><label class="sub"><input type="checkbox" id="all"><span id="totals"></span></label><div class="flex"><button id="checkSelected">测试所选</button><button id="mark">改成人标记</button><button id="pause">暂时屏蔽</button><button id="block" class="bad">永久屏蔽</button><button id="allow" class="primary" hidden>放行所选</button></div></div></div><div id="rows"></div></section>
 <section class="panel" id="released" hidden><div class="between"><h2>实际放行</h2><div class="flex"><span id="routeCount" class="pill"></span><button id="addResource">＋ 手动添加资源</button></div></div>
@@ -219,10 +219,10 @@ const client=String.raw`(()=>{
   }
   function decide(action,ids,scopeNote=''){
     if(!ids.length)return;
-    const note={allow:'解除所选资源的屏蔽或待审状态，保留成人标记。不会放行其他同名网址。',
-      mark:'修改同一资源全部线路的标记，不解除永久或暂时屏蔽。开启过滤时，新标为成人的资源可能需要重新审核。',
-      block:'同一网址的直连和加速线路都将永久屏蔽，关闭过滤也不放行。名称相似但网址不同的新资源只会待审，不影响已放行的网址。',
-      pause:'暂时屏蔽同一网址的全部线路。关闭过滤时会自动放行，重新开启后仍会拦截。'};
+    const note={allow:'仅放行所选资源链接，保留成人标记。同一链接的别名合并为一条，不影响其他线路。',
+      mark:'修改所选链接的标记，不解除永久或暂时屏蔽。开启过滤时，新标为成人的资源可能需要重新审核。',
+      block:'永久屏蔽所选链接及其在其他来源的重复项，关闭过滤也不放行。名称相似但网址不同的新资源只会待审，不影响已放行的网址。',
+      pause:'仅暂时屏蔽所选链接。关闭过滤时会自动放行，重新开启后仍会拦截。'};
     ask(actions[action]+' · '+ids.length+' 项',scopeNote+note[action],()=>{
       const mark={normal:false,adult:true,reset:null}[$('markValue').value];
       change(action,{ids,mark});
@@ -239,11 +239,12 @@ const client=String.raw`(()=>{
     if(!review&&r.auto)bar.append(el('span','pill','自动放行'));
     if(r.adult || review || r.mark!=null)bar.append(el('span',r.adult?'pill bad adult-tag':'pill quiet',r.adult?'成人':'非成人'));
     if(r.mark!=null)bar.append(el('small','','人工标记'));
+    if(review&&r.apis.length)bar.append(el('span','pill quiet route-kind',r.relay?'加速':'直连'));
     if(review&&r.state!=='accepted'){
-      const note=r.apis.length?'仅处理 '+r.id+' 的 '+r.apis.length+' 条线路。':
+      const note=r.apis.length?'仅增加 1 条线路（'+(r.relay?'加速':'直连')+'）：'+r.apis[0]+'。':
         '仅解除 '+r.id+' 的屏蔽。当前没有可用线路，来源恢复后按放行决定合并。';
-      // Use this row's target, never the checkbox selection or its display name.
-      bar.append(button(r.apis.length?'放行此网址':'解除此网址屏蔽',
+      // The row ID is the delivery link, not the nested relay destination.
+      bar.append(button(r.apis.length?'只放行此链接':'解除此网址屏蔽',
         ()=>decide('allow',[r.id],note+'其他勾选项不受影响。'),'review-allow'));
     }
     return bar;
@@ -264,13 +265,13 @@ const client=String.raw`(()=>{
     const panel=$('rows');panel.replaceChildren();if(!visible.length)panel.append(el('p','empty','没有符合条件的资源'));
     for(const r of visible){
       const line=el('div','row item'),input=el('input','');input.id='pick-'+panel.childElementCount;input.type='checkbox';input.onchange=()=>{if(input.checked)chosen.add(r.id);else chosen.delete(r.id);count()};
-      const body=el('div','grow'),name=el('label','');name.htmlFor=input.id;name.append(el('b','',r.names.join(' / ')));body.append(name,tags(r,true),el('p','',r.id));
-      body.append(el('p','',(r.sources.length?owners(r)+' · '+r.apis.length+'条线路':'当前来源已无此项，仅保留规则')+' · '+added(r)));
+      const body=el('div','grow'),name=el('label','');name.htmlFor=input.id;name.append(el('b','',r.names.join(' / ')));body.append(name,tags(r,true),el('p','',r.apis[0]?.slice(8)||r.id));
+      body.append(el('p','',(r.sources.length?owners(r)+(r.names.length>1?' · '+r.names.length+'个名称共用此链接':''):'当前来源已无此项，仅保留规则')+' · '+added(r)));
       if(r.auto)body.append(el('p','warn','重新开启过滤后：'+labels[r.kind]));
       if(r.reason)body.append(el('p','warn',r.reason));
       reviewLinks(body,r.links,true);
       if(r.similar&&r.state==='pending'){
-        const tools=el('div','flex'),note='仅处理 '+r.id+' 的 '+r.apis.length+' 条线路。';
+        const tools=el('div','flex'),note='仅处理这一条资源链接：'+r.apis[0]+'。';
         tools.append(button('永久屏蔽此网址',()=>decide('block',[r.id],note),'bad'));
         body.append(tools);
       }
@@ -302,11 +303,7 @@ const client=String.raw`(()=>{
     $('applyOrder').disabled=Boolean(batch)||!orderChanged();
   }
   function decideRoutes(action,rows){
-    const targets=new Set(rows.map(r=>r.id));
-    const count=state.released.filter(r=>targets.has(r.id)).length;
-    const note='所选 '+rows.length+' 条线路涉及 '+targets.size+' 个资源，合计影响 '+count+' 条放行线路。'+
-      (count>rows.length?'包含未选中的同一资源线路。':'');
-    decide(action,[...targets],note);
+    decide(action,rows.map(r=>r.route),'仅影响所选 '+rows.length+' 条放行线路。');
   }
   function applyOrder(){
     if(batch||!orderChanged())return;
@@ -325,7 +322,7 @@ const client=String.raw`(()=>{
     $('routeCount').textContent=listed.length+' / '+state.count+' 条线路 · 成人 '+listed.filter(r=>r.adult).length;
     const preview=orderChanged(),hint=$('orderHint');hint.classList.toggle('preview',preview);
     hint.textContent=preview?'预览中 · 原序号 → 新序号。只调整当前列表，不受勾选影响。':
-      $('routeSort').value==='default'?'当前为订阅顺序。勾选用于批量操作，屏蔽与标记按资源生效。':
+      $('routeSort').value==='default'?'当前为订阅顺序。勾选用于批量操作，屏蔽与标记仅对所选链接生效。':
       listed.length<2?'至少需要两条线路才能调整顺序。':'当前列表与订阅顺序一致。';
     if($('routeSort').value==='speed')hint.textContent+=' 按有效接口耗时从短到长排列，未测或未通过的排在后面。';
     routeControls();
@@ -414,7 +411,7 @@ const client=String.raw`(()=>{
     $('stats').replaceChildren(...['来源 '+t.raw+' 条','跳过 '+t.skipped,t.manual?'手动添加 '+t.manual:'','去重 '+t.duplicates,t.seed?'迁移补充 '+t.seed:'','剩余 '+t.unique,'未放行 '+t.excluded,'实际放行 '+state.count+' 条'].filter(Boolean).map(v=>el('span','',v)));
     $('schedule').textContent=(active.length?period(state.period):'暂无自动更新来源')+(active.length&&state.next?' · 下次更新 '+clock(state.next)+'（北京）':'')+' · 成人过滤'+(state.adult?'已开启':'已关闭');
     $('health').textContent='最近状态：成功'+ok+'路，失败'+bad+'路'+(active.length-ok-bad?'，待更新'+(active.length-ok-bad)+'路':'');
-    $('policy').textContent=state.adult?'同一网址的直连和加速线路一起审核。仅名称相似、网址不同的新资源进入待审核，可单独放行或屏蔽。':'过滤已关闭：除永久屏蔽外，所有资源自动放行。重新开启后恢复审核决定。';
+    $('policy').textContent=state.adult?'同一资源链接的多个名称合并显示。名称相似但链接不同的新资源需单独审核。':'过滤已关闭：除永久屏蔽外，所有资源自动放行。重新开启后恢复审核决定。';
     $('refresh').disabled=!active.length;
     $('undo').disabled=!state.undo;$('undo').textContent=state.undo?.redo?'重做上一步':'撤销上一步';
     $('undo').title=state.undo?actions[state.undo.action]+' · '+state.undo.items+' 项':'暂无可撤销的修改，更新来源后撤销失效';
