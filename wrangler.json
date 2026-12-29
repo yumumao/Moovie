@@ -1,0 +1,11 @@
+{
+  "name": "moovie-subscription",
+  "main": "managed.mjs",
+  "compatibility_date": "2026-01-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "triggers": { "crons": ["*/15 * * * *"] },
+  "durable_objects": { "bindings": [{ "name": "CATALOG", "class_name": "CatalogStore" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["CatalogStore"] }]
+}

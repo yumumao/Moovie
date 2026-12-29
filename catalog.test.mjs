@@ -1,0 +1,189 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {start,apply,inspect,parseSource,similar,sourceUrl} from './catalog.mjs';
+import {pack,decodeFormat2} from './worker.mjs';
+const site=(name,key)=>({key,name,api:`https://${key}.example.org/api/`,detail:`https://${key}.example.org`});
+const first=site('银河星空资源','a'), other=site('山川影院','b');
+const text=(...sites)=>pack({cache_time:7200,api_site:Object.fromEntries(sites.map(({key,...s})=>[key,s]))});
+const json=(...sources)=>JSON.stringify({version:1,sources});
+const raw=(...rows)=>JSON.stringify({total:rows.length,data:rows.map(r=>({...r,link:r.detail,status:'ok',health:{is_alive:true}}))});
+function boot(){
+ const s=start(100);s.text=text(first,other);s.seed=[first,other];s.count=2;
+ s.approved={'a.example.org/api':true,'b.example.org/api':true};
+ s.sources=['1','2','3'].map(id=>({id,name:'Demo '+id,url:`https://feed${id}.example.org/list`,enabled:true,rows:[],skipped:0,last:0}));
+ return s;
+}
+const names=s=>s.text?decodeFormat2(s.text).map(r=>r.name):[];
+const get=(s,code)=>inspect(s).rows.find(r=>r.id.startsWith(code+'.'));
+const source=(x,y,z)=>async s=>{const r=[x,y,z][Number(s.id)-1];if(!r)throw Error('http-530');return r};
+const refresh=(s,...b)=>apply(s,{action:'refresh'},200+s.rev,source(...b));
+const decide=(s,code,action)=>apply(s,{action,ids:[get(s,code).id]},300+s.rev);
+test('either a mostly similar label or canonical address triggers review even across feeds; release is scoped',async()=>{
+  let s=await refresh(boot(),json(first),text(other),raw(first));
+  s=await decide(s,'a','block');
+  const copy=site('🎬 银河星空新版资源站（2）','c');
+  const renamed={...first,name:'完全不同',api:first.api.slice(0,-1)};
+  s=await refresh(s,json(renamed),text(other),raw(copy,site('遥远世界','d')));
+  assert.deepEqual(names(s),[other.name]);
+  assert.equal(get(s,'a').state,'blocked');assert.match(get(s,'a').reason,/网址/);
+  assert.equal(get(s,'c').state,'blocked');assert.match(get(s,'c').reason,/名称/);
+  assert.equal(get(s,'d').state,'pending');
+  s=await decide(s,'c','allow');
+  s=await refresh(JSON.parse(JSON.stringify(s)),json(renamed),text(other),raw(copy));
+  assert.equal(get(s,'c').state,'accepted');assert.equal(get(s,'a').state,'blocked');
+  assert.equal(names(s).length,2);
+  assert(similar('极光森林','极光森木'));assert(!similar('电影资源','新闻资源'));
+});
+test('block remembers aliases through disappearance, direct and relay; no unfiltered fallback',async()=>{
+ const relay={...first,key:'proxy',api:'https://relay.example.org/?url='+encodeURIComponent(first.api)};
+ let s=await refresh(boot(),json(first),text(relay),raw(first));
+ assert.equal(names(s).length,2);s=await decide(s,'a','block');assert.deepEqual(names(s),[]);
+ s=await refresh(s,json(other),text(other),raw(other));
+ s=await refresh(s,json(first),text(relay),null);assert.deepEqual(names(s),[other.name]);
+ s=await decide(s,'a','allow');assert.equal(names(s).length,3);
+});
+test('manual decision persists, adult evidence beats old approvals, manual denies survive filtering off',async()=>{
+ const c=site('未知站点','c');let s=await refresh(boot(),json(first),text(other),raw(c));
+ assert.equal(get(s,'c').state,'pending');s=await decide(s,'c','allow');assert.equal(names(s).length,3);
+ s=await refresh(s,json(first),text(other),raw({...c,tags:['成人']}));assert.equal(get(s,'c').state,'adult');
+ s=await refresh(s,json(first),text(other),raw({...c,name:'改名'}));assert.equal(get(s,'c').state,'adult');
+ s=await decide(s,'b','block');s=await apply(s,{action:'settings',adult:false,period:3600},500);
+ assert.equal(get(s,'c').state,'accepted');assert.equal(get(s,'b').state,'blocked');
+});
+test('a failed upstream retains only its own rows, full outage preserves the last generated file',async()=>{
+ let s=await refresh(boot(),json(first),text(other),raw(first));const next=s.next;
+ s=await refresh(s,json({...first,name:'更新成功'}),null,raw(first));
+ assert.deepEqual(names(s),['更新成功',other.name]);assert.equal(s.sources[1].error,'http-530');assert.equal(s.next,next);
+ const old=s.text;s=await refresh(s,null,null,null);assert.equal(s.text,old);
+ assert.equal(s.history[0].failed,3);
+ await assert.rejects(apply(s,{action:'save',id:'2',name:'新地址',url:'https://new.example.org/s'},400,source()));
+ assert.equal(s.text,old);
+});
+test('monitor parser rejects unhealthy rows; unsafe source URLs and fake formats fail closed',()=>{
+ const m=JSON.parse(raw(first,other));m.data[0].status='down';assert.equal(parseSource(JSON.stringify(m)).rows.length,1);
+ for(const x of ['file:///a','http://domain.example/a','https://127.0.0.1','https://a.local/s','https://example.com:81/','https://u:p@invalid','https://x.example/s#fragment'])assert.throws(()=>sourceUrl(x));
+ for(const x of ['<html>',json(),'{"data":[]}',raw({...first,api:'http://bad.example/a'})])assert.throws(()=>parseSource(x));
+ assert.equal(parseSource(JSON.stringify({api_site:{a:first}})).rows.length,1);
+});
+
+test('false positive quarantine stays after rename, one release does not weaken original rule, adult rules also use names',async()=>{
+  const oldName=site('银河星空官方','c');
+  let s=await refresh(boot(),json(first),text(other),raw(oldName));
+  s=await decide(s,'c','allow');s=await decide(s,'a','block');assert.equal(get(s,'c').state,'blocked');
+  const alias={...oldName,name:'陌生名字'};
+  s=await refresh(s,json(other),text(other),raw(alias));assert.equal(get(s,'c').state,'blocked');
+  s=await decide(s,'c','allow');s=await refresh(s,json(first),text(other),raw(oldName));
+  assert.equal(get(s,'c').state,'accepted');assert.equal(get(s,'a').state,'blocked');
+  const adult=site('偏远小屋','f');s=await refresh(s,json(other),text(other),raw({...adult,tags:['成人']},site('偏远小屋采集站','g')));
+  assert.equal(get(s,'g').state,'adult');s=await decide(s,'g','allow');
+  assert.equal(get(s,'f').state,'adult');assert.equal(get(s,'g').state,'accepted');
+});
+
+test('majority match also catches short three-character labels; cosmetic variants normalize',()=>{
+  assert(similar('云星河资源站','云星海影视'));assert(similar('⚡银河资源（1）','🎬 银河采集站'));
+  assert(!similar('南海','北海'));assert(!similar('云月影视','星空影院'));
+});
+test('an explicit exclusion is remembered even if an adult filter is toggled or a new near match was previously allowed',async()=>{
+ const c=site('清风电影','c');let s=await refresh(boot(),json(first),text(other),raw(c));s=await decide(s,'c','block');
+ s=await apply(s,{action:'settings',period:0,adult:false},500);assert.equal(s.next,0);assert.equal(get(s,'c').state,'blocked');
+ assert.equal(await apply(s,{action:'tick'},600,()=>assert.fail('unexpected fetch')),s);
+});
+
+test('review keeps actual paired resource and website URLs for each route, never invents historical links',async()=>{
+ const relay={...first,key:'relay',api:'https://relay.example.org/?url='+encodeURIComponent(first.api)};
+ const directory={...first,detail:'https://info.example.org/path?site=a&lang=zh'};
+ let s=await refresh(boot(),json(first),text(relay),raw(first,directory));
+ assert.deepEqual(get(s,'a').links,[{api:first.api,detail:first.detail},{api:relay.api,detail:first.detail},{api:first.api,detail:directory.detail}]);
+ assert.equal(get(s,'a').apis.length,2);
+ s=await decide(s,'a','block');assert.equal(get(s,'a').links.length,3);
+ s=await refresh(s,json(other),text(other),raw(other));assert.deepEqual(get(s,'a').links,[]);
+});
+
+const filter=(s,adult)=>apply(s,{action:'settings',adult,period:s.period},1000+s.rev);
+test('filter off is a reversible view of every non-permanent target, even if new, temporary or adult',async()=>{
+ const adult={...site('远洋乐园','c'),adult:true}, pending=site('玉石翡翠','d'), alias=site('银河星空官方','e');
+ let s=await refresh(boot(),json(first),text(other),raw(adult,pending,alias));
+ s=await decide(s,'a','block');s=await decide(s,'b','pause');
+ const reasons=s=>['a','b','c','d','e'].map(k=>get(s,k).kind);
+ assert.deepEqual(reasons(s),['manual','temporary','adult','pending','temporary']);
+ assert.equal(names(s).length,0);
+ s=await filter(s,false);assert.equal(names(s).length,4);
+ assert.equal(get(s,'a').state,'blocked');assert.equal(get(s,'c').adult,true);
+ assert.equal(inspect(s).released.filter(x=>x.adult).length,1);
+ assert.equal(get(s,'b').auto,true);assert.equal(get(s,'e').state,'accepted');
+ await assert.rejects(decide(s,'a','pause'));
+ const f=site('新天地','f');s=await refresh(s,json(first),text(other),raw(adult,pending,alias,f));
+ assert.equal(get(s,'f').state,'accepted');assert.equal(names(s).length,5);
+ s=await filter(JSON.parse(JSON.stringify(s)),true);
+ assert.deepEqual(reasons(s),['manual','temporary','adult','pending','temporary']);
+ assert.equal(get(s,'f').state,'pending');assert.equal(names(s).length,0);
+ s=await decide(s,'c','allow');assert.equal(inspect(s).released[0].adult,true);
+ s=await decide(s,'b','allow');assert.equal(names(s).length,2);
+});
+test('released rows are exactly what the player sees; route aliases and ordering survive exclusions and refresh',async()=>{
+ const relay={...first,key:'relay',api:'https://relay.example.org/?url='+encodeURIComponent(first.api)};
+ let s=await refresh(boot(),json(first),text(other,relay),raw(first));
+ const list=()=>inspect(s).released;
+ assert.deepEqual(list().map(r=>r.name),names(s));assert.equal(list().length,3);
+ const id=list()[1].route;
+ const edit=(action,params)=>apply(s,{action,route:id,...params},2000+s.rev);
+ s=await edit('rename',{name:'  我的频道  '});s=await edit('position',{position:1});
+ assert.equal(names(s)[0],'我的频道');assert.deepEqual(list().map(r=>r.name),names(s));
+ await assert.rejects(edit('rename',{name:'<bad>'}));await assert.rejects(edit('position',{position:4}));
+ s=await decide(s,'b','pause');assert.equal(list().length,2);
+ await assert.rejects(edit('rename',{name:'隐藏项'}));
+ s=await refresh(JSON.parse(JSON.stringify(s)),json(first),text(other,relay),raw(first));
+ s=await decide(s,'b','allow');assert.equal(list()[0].name,'我的频道');
+ s=await edit('rename',{name:''});assert.equal(list()[0].name,other.name);
+ s=await decide(s,'a','block');assert.equal(list().length,1);
+ s=await filter(s,false);assert.equal(list().length,1);assert.equal(list()[0].route,id);
+});
+
+test('adult labels may be set during a block and edited later without releasing it',async()=>{
+ let s=await refresh(boot(),json(first),text(other),raw({...other,tags:['成人']}));
+ const act=(code,action,mark)=>apply(s,{action,ids:[get(s,code).id],mark},300+s.rev);
+ s=await act('a','block',true);assert.equal(get(s,'a').kind,'manual');assert(get(s,'a').adult);
+ s=await act('b','pause',false);assert.equal(get(s,'b').kind,'temporary');assert(!get(s,'b').adult);
+ s=await act('a','mark',false);assert(get(s,'a').permanent);assert(!get(s,'a').adult);
+ s=await act('a','mark',true);s=await filter(s,false);
+ assert.deepEqual(names(s),[other.name]);assert(get(s,'a').adult);
+ s=await act('b','mark',null);assert(inspect(s).released[0].adult);
+ s=await filter(s,true);assert(get(s,'b').paused);assert(get(s,'a').permanent);
+ s=await act('a','allow');assert(get(s,'a').adult);assert(inspect(s).released[0].adult);
+ s=await refresh(JSON.parse(JSON.stringify(s)),json(first),text(other),raw(first));
+ assert(get(s,'a').adult);assert.equal(get(s,'a').state,'accepted');
+ await assert.rejects(act('b','mark','not-a-boolean'));
+});
+
+test('marking alone cannot undo a block, approve a new target, or disable a name rule',async()=>{
+ const copy=site('银河星空官方','c'), fresh=site('白玉山','d');
+ let s=await refresh(boot(),json(first),text(other),raw(copy,fresh,{...other,adult:true}));
+ const mark=(key,value)=>apply(s,{action:'mark',ids:[get(s,key).id],mark:value},900+s.rev);
+ s=await decide(s,'a','block');s=await mark('c',false);assert.equal(get(s,'c').kind,'temporary');
+ s=await mark('d',true);assert.equal(get(s,'d').kind,'adult');
+ s=await mark('d',false);assert.equal(get(s,'d').kind,'pending');
+ s=await mark('b',false);assert.equal(get(s,'b').kind,'pending');assert(!get(s,'b').adult);
+ s=await mark('b',null);assert.equal(get(s,'b').kind,'adult');assert(get(s,'b').adult);
+ s=await decide(s,'b','allow');assert(get(s,'b').adult);assert.equal(get(s,'b').state,'accepted');
+ s=await mark('b',true);assert.equal(get(s,'b').state,'accepted');
+ s=await mark('b',true);assert.equal(get(s,'b').state,'accepted');assert.equal(get(s,'b').mark,true);
+ await assert.rejects(mark('d',undefined));
+});
+
+test('duplicate counts precede filters; first-seen survives renames, absence and later sync',async()=>{
+ const copy={...first,key:'copy',api:first.api.slice(0,-1)},third=site('橙子频道','c');
+ const mon=JSON.parse(raw(other,third,first));mon.data[2].status='down';
+ let s=await refresh(boot(),json(first),text(other,copy),JSON.stringify(mon));
+ let v=inspect(s);assert.deepEqual(v.stats,{raw:6,skipped:1,duplicates:2,unique:3,seed:0,excluded:1});
+ assert.deepEqual(v.sources.map(r=>r.duplicates),[0,1,1]);assert.equal(get(s,'c').added,200);
+ s=await decide(s,'a','block');assert.equal(inspect(s).stats.duplicates,2);assert.equal(inspect(s).stats.excluded,2);
+ s=await refresh(s,json(other),text(other),raw(other));assert(!get(s,'c'));
+ s=await refresh(s,json(first),text(other),raw({...third,name:'雪莲花'}));assert.equal(get(s,'c').added,200);
+ s=await decide(s,'c','allow');const line=inspect(s).released.find(r=>r.id===get(s,'c').id);
+ assert.equal(line.added,200);assert.deepEqual(line.sources,['3']);
+ s=await apply(s,{action:'save',name:'新来源',url:'https://extra.example.org/source'},800,async()=>json(third));
+ assert.equal(inspect(s).sources.at(-1).added,800);assert.equal(inspect(s).sources.at(-1).duplicates,1);
+ delete s.firstSeen;assert.equal(get(s,'c').added,0);
+ s=await refresh(s,json(first),text(other),raw(other,third,site('雪山湖泊','d')));
+ assert.equal(get(s,'c').added,0);assert(get(s,'d').added>0);
+});

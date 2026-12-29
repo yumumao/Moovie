@@ -1,0 +1,20 @@
+# Release allowlist. Never publish state, generated subscriptions or local settings.
+*
+!/.gitignore
+!/README.md
+!/wrangler.json
+!/admin-ui.mjs
+!/catalog.mjs
+!/catalog.test.mjs
+!/freeze.mjs
+!/managed.mjs
+!/managed.test.mjs
+!/route-check.mjs
+!/worker.mjs
+!/docs/
+!/docs/images/
+!/docs/images/start.png
+!/docs/images/sources.png
+!/docs/images/review.png
+!/docs/images/released.png
+!/docs/images/settings.png
