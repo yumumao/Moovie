@@ -19,20 +19,25 @@ async function check(url){
     if(!res.ok || Number(res.headers.get('content-length'))>maxBytes){
       await res.body?.cancel();return result(res.ok?'size':'http-'+res.status);
     }
-    if(!res.body)return result('format');
+    if(!res.body)return result('blank');
     const decoder=new TextDecoder();let size=0,body='';
     for await(const chunk of res.body){
       size+=chunk.byteLength;if(size>maxBytes)return result('size');
       body+=decoder.decode(chunk,{stream:true});
     }
-    const parsed=JSON.parse(body+decoder.decode());
-    if(!Array.isArray(parsed?.list) || (parsed.code!=null && ![1,200,'1','200'].includes(parsed.code)))return result('format');
+    const text=(body+decoder.decode()).trim();
+    if(!text)return result('blank');
+    if(/^(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i.test(text))return result('html');
+    if(/^<(?:\?xml\b|rss\b|list\b)/i.test(text))return result('xml');
+    const parsed=JSON.parse(text);
+    if(parsed?.code!=null && ![1,200,'1','200'].includes(parsed.code))return result('code');
+    if(!Array.isArray(parsed?.list))return result('list');
     if(!parsed.list.length)return result('empty');
     const valid=parsed.list.some(r=>typeof r?.vod_name==='string' && r.vod_name.trim() &&
       (typeof r.vod_id==='number' || (typeof r.vod_id==='string' && r.vod_id.trim())));
-    return result(valid?'ok':'format');
+    return result(valid?'ok':'fields');
   }catch(e){
-    return result(signal.aborted||['TimeoutError','AbortError'].includes(e.name)?'timeout':e instanceof SyntaxError?'format':'network');
+    return result(signal.aborted||['TimeoutError','AbortError'].includes(e.name)?'timeout':e instanceof SyntaxError?'not-json':'network');
   }
 }
 export async function checkRoutes(urls){return Promise.all(urls.map(check))}

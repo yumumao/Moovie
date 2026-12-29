@@ -124,7 +124,7 @@ export class CatalogStore {
         return tick?empty(204):reply(inspect(changed));
       } catch(e){
         if(tick)throw e;
-        const error=['capacity','last','duplicate'].includes(e.message)?e.message:category(e);
+        const error=['capacity','last','duplicate','unavailable'].includes(e.message)?e.message:category(e);
         return reply({error},422);
       }
     } finally {this.busy=false;}

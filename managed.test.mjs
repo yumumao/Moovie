@@ -125,7 +125,10 @@ test('manual checks are authenticated, limited to stored routes and never mutate
   ()=>Response.json({list:[]}),()=>new Response('<html>private fixture</html>'),()=>Response.json({list:[{}]}),
   ()=>new Response('private fixture',{status:503}),()=>new Response('x'.repeat(524289)),
   ()=>{throw new DOMException('private fixture','TimeoutError')},()=>new Response(null,{status:302,headers:{Location:row.api}}),
-  ()=>Response.json({code:0,list:[{vod_id:1,vod_name:'private fixture'}]})];
+  ()=>Response.json({code:0,list:[{vod_id:1,vod_name:'private fixture'}]}),
+  ()=>new Response('private fixture',{status:403}),()=>new Response('private fixture',{status:530}),
+  ()=>Response.json({data:[]}),()=>new Response('private fixture'),()=>new Response('<?xml version="1.0"?><rss/>'),
+  ()=>new Response('  '),()=>new Response(null,{status:204})];
  let calls=0;t.mock.method(globalThis,'fetch',async (url,opts)=>{
   const u=new URL(url);assert.equal(u.origin+u.pathname,row.api);assert.equal(u.searchParams.get('ac'),'list');assert.equal(u.searchParams.get('pg'),'1');
   assert.equal(opts.redirect,'manual');assert(opts.signal);assert(!new Headers(opts.headers).has('cookie'));assert(!new Headers(opts.headers).has('authorization'));
@@ -135,12 +138,13 @@ test('manual checks are authenticated, limited to stored routes and never mutate
  for(const apis of [[],[row.api,'https://other.example.org/api'],[row.api,row.api],Array(4).fill(row.api)])
    assert.equal((await post({...cmd,apis},c)).status,422);
  assert.equal(calls,0);assert.equal((await post({...cmd,rev:1},c)).status,409);
- for(const expected of ['ok','empty','format','format','http-503','size','timeout','http-302','format']){
+ for(const expected of ['ok','empty','html','fields','http-503','size','timeout','http-302','code',
+   'http-403','http-530','list','not-json','xml','blank','blank']){
    const response=await post(cmd,c);assert.equal(response.status,200);
    const [result]=await response.json();assert.equal(result.status,expected);assert(result.ms>=0);
    assert(!/private|https:|vod_name/.test(JSON.stringify(result)));
  }
- assert.equal(calls,9);assert.deepEqual(await (await post({action:'state'},c)).json(),before);
+ assert.equal(calls,16);assert.deepEqual(await (await post({action:'state'},c)).json(),before);
  assert.equal(await (await call(sub)).text(),seed);assert.equal(data.get('catalog').history.length,0);
 });
 test('a slow interface check does not lock out sync or accept overlapping checks',async t=>{
@@ -169,4 +173,28 @@ test('format selector returns a protected link only on request; TVBox sites and 
  assert.equal((await (await call(sites)).json()).sites[0].name,'Edited');
  await post({action:'block',ids:[info.rows[0].id],rev:edited.rev},c);
  for(const path of [sub,sites,index])assert.equal((await call(path)).status,503);
+});
+
+test('undo is private, revision-checked, durable across object restarts and updates both feeds atomically',async t=>{
+ const {env,post,login,data,call,sub}=fixture(true),cookie=await login();let reads=0;
+ t.mock.method(globalThis,'fetch',async()=>{reads++;return Response.json({version:1,sources:[row]})});
+ const write=async body=>{const r=await post(body,cookie);assert.equal(r.status,200);return r.json()};
+ const feed=await write({action:'save',rev:0,name:'UniqueList',url:'https://hidden.example.org/list'});
+ const approved=await write({action:'allow',rev:1,ids:[feed.rows[0].id]});
+ const tv='/tvbox/'+env.SUB_KEY,config=await (await call(tv)).text();assert.equal(approved.count,1);
+ const deleted=await write({action:'remove',rev:2,id:feed.sources[0].id});
+ assert.equal(deleted.undo.action,'remove');assert(!/UniqueList|hidden\.example|demo\.example/.test(JSON.stringify(deleted)));
+ assert.equal((await call(tv)).status,503);assert.equal((await call(sub)).status,503);
+ const storage={get:async k=>structuredClone(data.get(k)),put:async(k,v)=>data.set(k,structuredClone(v))};
+ const again=new CatalogStore({storage},env);env.CATALOG.get=()=>again;
+ assert.deepEqual((await write({action:'state'})).undo,deleted.undo);
+ assert.equal((await post({action:'undo',rev:3})).status,401);
+ assert.equal((await post({action:'undo',rev:2},cookie)).status,409);
+ assert.equal((await post({action:'redo',rev:3},cookie)).status,422);
+ const restored=await write({action:'undo',rev:3,sources:[],undo:{action:'bad'}});
+ assert.deepEqual(restored.sources,feed.sources);assert.equal(restored.rev,4);
+ assert.equal(await (await call(sub)).text(),seed);assert.equal(await (await call(tv)).text(),config);
+ assert.equal((await post({action:'undo',rev:3},cookie)).status,409);
+ assert.equal((await write({action:'redo',rev:4})).count,0);assert.equal(reads,1);
+ assert(!/UniqueList|hidden\.example|demo\.example/.test(await (await call('/status',{Authorization:'Bearer '+env.STATUS_KEY})).text()));
 });

@@ -187,3 +187,65 @@ test('duplicate counts precede filters; first-seen survives renames, absence and
  s=await refresh(s,json(first),text(other),raw(other,third,site('雪山湖泊','d')));
  assert.equal(get(s,'c').added,0);assert(get(s,'d').added>0);
 });
+
+const restore=(s,action='undo')=>apply(JSON.parse(JSON.stringify(s)),{action},400+s.rev,()=>assert.fail('unexpected fetch'));
+test('one step reverts the entire review decision, including manual marks, exceptions and inferred holds',async()=>{
+ const copy=site('银河星空官方','c');
+ let s=await refresh(boot(),json(first),text(other),raw(copy));
+ assert.equal(inspect(s).undo,null);await assert.rejects(restore(s),/unavailable/);
+ const a=get(s,'a').id,b=get(s,'b').id;
+ const block=await apply(s,{action:'block',ids:[a,b,a],mark:true},301);
+ assert.equal(block.count,0);assert.equal(get(block,'c').state,'blocked');
+ assert.deepEqual(inspect(block).undo,{action:'block',items:2,at:301,redo:false,count:2,adult:true});
+ const restored=await restore(block);assert.equal(restored.text,s.text);assert.deepEqual(inspect(restored).rows,inspect(s).rows);
+ assert.deepEqual(restored.holds,s.holds);assert.equal(restored.rev,block.rev+1);assert.equal(restored.history[0].target,'block');
+ assert.equal(inspect(restored).undo.redo,true);await assert.rejects(restore(restored),/unavailable/);
+ const again=await restore(restored,'redo');assert.deepEqual(again.blocks,block.blocks);assert.deepEqual(again.marks,block.marks);
+ const allow=await apply(again,{action:'allow',ids:[a,b,get(again,'c').id]},308);
+ assert.equal(allow.count,3);const revoked=await restore(allow);
+ assert.deepEqual(inspect(revoked).rows,inspect(again).rows);assert.deepEqual(revoked.exceptions,again.exceptions);
+ const newer=await apply(restored,{action:'pause',ids:[b],mark:false},309);
+ await assert.rejects(restore(newer,'redo'),/unavailable/);assert.equal((await restore(newer)).text,s.text);
+});
+test('source changes, aliases, position, settings and labels are reversible without extra reads',async()=>{
+ const s=await refresh(boot(),json(first),text(other),raw(first));const route=inspect(s).released[1].route;
+ for(const cmd of [{action:'move',id:'1',by:1},{action:'toggle',id:'2'},{action:'remove',id:'1'},
+    {action:'save',id:'1',url:s.sources[0].url,name:'renamed'},
+    {action:'save',id:'1',url:'https://new.example.org/list',name:'replaced'},
+    {action:'save',url:'https://other.example.org/list',name:'added'},
+    {action:'settings',period:0,adult:false},{action:'position',route,position:1},{action:'rename',route,name:'new name'},
+    {action:'mark',ids:[get(s,'a').id],mark:true}]){
+   const edited=await apply(s,cmd,330,async()=>json({...site('added','c'),adult:true}));
+   assert.equal(inspect(edited).undo.action,cmd.action);
+   const back=await restore(edited),again=await restore(back,'redo');
+   for(const [actual,expected] of [[back,s],[again,edited]]){
+     for(const k of ['sources','firstSeen','flags','period','next','adult','text'])assert.deepEqual(actual[k],expected[k],cmd.action+' '+k);
+     assert.deepEqual(inspect(actual).released,inspect(expected).released);assert.deepEqual(inspect(actual).rows,inspect(expected).rows);
+   }
+ }
+});
+test('no-ops and failed edits preserve the last step, a real sync invalidates it without rolling back new data',async()=>{
+ const s=await refresh(boot(),json(first),text(other),raw(first));
+ const edited=await decide(s,'a','block');
+ assert.equal(await apply(edited,{action:'tick'},220),edited);
+ assert.equal(await apply(edited,{action:'settings',adult:edited.adult,period:edited.period},221),edited);
+ await assert.rejects(apply(edited,{action:'remove',id:'absent'},222));
+ assert.equal((await restore(edited)).text,s.text);
+ const changed=await refresh(edited,json(first),text({...other,name:'changed'}),raw(first));
+ assert.equal(inspect(changed).undo,null);await assert.rejects(restore(changed),/unavailable/);assert.deepEqual(names(changed),['changed']);
+ const tick=await apply(edited,{action:'tick'},edited.next,source(json(first),text(other),raw(first)));
+ assert.equal(inspect(tick).undo,null);assert.equal(tick.next,edited.next+edited.period);
+});
+
+test('reversal keeps legacy dates unknown, previews filter changes and does not keep older patches',async()=>{
+ const old=await refresh(boot(),json(first),text(other),raw(first));delete old.firstSeen;
+ assert.equal(await apply(old,{action:'tick'},250),old);
+ const edit=await apply(old,{action:'settings',adult:false,period:0},300);
+ assert.equal(inspect(edit).undo.adult,true);assert.equal(edit.undo.patch.sources,undefined);
+ const restored=await restore(edit);assert.equal(inspect(restored).undo.adult,false);
+ assert(inspect(restored).released.every(r=>r.added===0));assert.equal(old.firstSeen,undefined);
+ const renamed=await apply(restored,{action:'save',id:'1',url:old.sources[0].url,name:'new'},305);
+ assert(!JSON.stringify(renamed.undo).includes('example.org'));assert.equal((await restore(renamed)).sources[0].name,old.sources[0].name);
+ const blocked=await decide(renamed,'b','block');assert.equal(inspect(blocked).undo.count,2);
+ assert(!JSON.stringify(blocked.undo).includes('Demo 1'));assert.equal((await restore(blocked)).sources[0].name,'new');
+});

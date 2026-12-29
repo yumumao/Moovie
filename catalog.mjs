@@ -266,15 +266,78 @@ function decide(s,cmd){
 export async function testSource(url,read=fetchSource){
   const {format,rows,skipped}=parseSource(await read({url:sourceUrl(url)}));return {format,count:rows.length,skipped};
 }
+// Keep just one inverse patch in the same atomic write as the catalog. Never
+// checkpoint auth, history, revisions, health timestamps or the encoded output.
+function inverse(before,after,action){
+  const patch={},same=(a,b)=>a===b||JSON.stringify(a)===JSON.stringify(b);
+  for(const key of ['adult','period','next','seed','order']){
+    const previous=key==='order'?(before.order||[]):before[key];
+    if(!same(previous,key==='order'?(after.order||[]):after[key]))patch[key]=previous;
+  }
+  // Reference unchanged feeds by ID. Retain a full feed only for a deletion;
+  // a name change, for example, does not need another copy of its cached rows.
+  const sourceEdit=['save','move','remove','toggle'].includes(action);
+  if(sourceEdit){
+    const feeds=new Map(after.sources.map(x=>[x.id,x]));
+    const sources=before.sources.map(row=>{
+      const next=feeds.get(row.id);
+      if(!next)return {removed:row};
+      const fields=Object.keys(row).filter(k=>!same(row[k],next[k]));
+      const unset=Object.keys(next).filter(k=>!(k in row));
+      if(!fields.length&&!unset.length)return row.id;
+      return {id:row.id,fields:fields.map(k=>[k,row[k]]),unset};
+    });
+    if(sources.length!==after.sources.length||sources.some((x,i)=>x!==after.sources[i].id))patch.sources=sources;
+  }
+  // Map values are never null. A null entry removes a key added by this edit,
+  // including an inferred hold, a new first-seen date or an adult rule token.
+  for(const name of ['approved','blocks','flags','holds','paused','marks','exceptions','renames','routes','targets']){
+    if(!sourceEdit&&['flags','routes','targets'].includes(name))continue;
+    const prev=decisionMap(before,name)||{},next=decisionMap(after,name)||{};
+    for(const id of new Set([...Object.keys(prev),...Object.keys(next)])){
+      if(!same(prev[id],next[id]))(patch.entries??=[]).push([name,id,prev[id]??null]);
+    }
+  }
+  return patch;
+}
+function decisionMap(s,name){
+  return name==='routes'||name==='targets'?s.firstSeen?.[name]:s[name];
+}
+function restorePatch(s,patch,now){
+  const {sources,entries,...fields}=patch;
+  if(sources){
+    const feeds=new Map(s.sources.map(x=>[x.id,x]));
+    s.sources=sources.map(x=>{
+      if(typeof x==='string')return feeds.get(x);
+      if(x.removed)return x.removed;
+      const row=feeds.get(x.id);
+      for(const [k,v] of x.fields)row[k]=v;
+      for(const k of x.unset)delete row[k];
+      return row;
+    });
+  }
+  for(const [name,id,value] of entries||[]){
+    const map=decisionMap(s,name)??(s[name]={});
+    if(value===null)delete map[id];else map[id]=value;
+  }
+  Object.assign(s,fields);
+  if(fields.next!==undefined&&s.period&&s.next<=now)s.next=Math.ceil((now+s.period)/900)*900;
+}
+function undoInfo(step){
+  if(!step)return null;
+  const {action,items,at,redo,count,adult}=step;return {action,items,at,redo,count,adult};
+}
 export async function apply(old,cmd,now,read=fetchSource){
+  if(cmd.action==='tick'&&(!old.period||now<old.next||!active(old).length))return old;
+  if(!old.firstSeen){old={...old};rememberDates(old,0);}
   const s=structuredClone(old),x=s.sources.find(r=>r.id===cmd.id);
-  if(!s.firstSeen)rememberDates(s,0);
+  const sync=cmd.action==='refresh'||cmd.action==='tick';
+  const restoring=cmd.action==='undo'||cmd.action==='redo';
   let ok=0,failed=0;
   switch(cmd.action){
     case 'tick':
     case 'refresh': {
       if(cmd.action==='tick'){
-        if(!s.period||now<s.next||!active(s).length)return old;
         s.scheduled=now;s.next+=s.period*(1+Math.floor((now-s.next)/s.period));
       }
       const list=cmd.id?[x]:active(s);requireValue(list.length && list.every(r=>r?.enabled));
@@ -286,6 +349,9 @@ export async function apply(old,cmd,now,read=fetchSource){
       if(failed)s.failures++;else if(active(s).every(r=>r.last&&!r.error))s.failures=0;
       break;
     }
+    case 'undo':case 'redo':
+      requireValue(s.undo && s.undo.redo===(cmd.action==='redo'),'unavailable');
+      restorePatch(s,s.undo.patch,now);break;
     case 'save': {
       const url=sourceUrl(cmd.url);requireValue(typeof cmd.name==='string' && cmd.name.trim() && cmd.name.length<=48);
       requireValue(!s.sources.some(r=>r!==x && r.url===url),'duplicate');
@@ -318,10 +384,23 @@ export async function apply(old,cmd,now,read=fetchSource){
     default: throw Error('Bad action');
   }
   // Only legacy stores can have a seed. Never populate one on a new installation.
-  if(s.seed && active(s).filter(r=>['1','2'].includes(r.id)).every(r=>r.last))s.seed=null;
-  rememberDates(s,now);rebuild(s,now);s.rev++;
+  if(!restoring && s.seed && active(s).filter(r=>['1','2'].includes(r.id)).every(r=>r.last))s.seed=null;
+  rememberDates(s,now);rebuild(s,now);
+  const event={at:now,action:cmd.action,ok,failed,count:s.count};
+  // A completed source refresh is a boundary: no older cache can replace it.
+  // A skipped timer tick already returned above; reads and tests never call apply.
+  if(sync)delete s.undo;
+  else {
+    const action=restoring?old.undo.action:cmd.action;
+    const patch=inverse(old,s,action);
+    if(!Object.keys(patch).length)return old;
+    const items=restoring?old.undo.items:['allow','block','pause','mark'].includes(action)?unique(cmd.ids).length:1;
+    s.undo={action,items,at:now,redo:cmd.action==='undo',count:old.count,adult:old.adult,patch};
+    if(restoring)event.target=action;
+  }
+  s.rev++;
   if(s.text && (ok || s.changed!==old.changed))s.success=now;
-  s.history.unshift({at:now,action:cmd.action,ok,failed,count:s.count});s.history.length=Math.min(40,s.history.length);
+  s.history.unshift(event);s.history.length=Math.min(40,s.history.length);
   requireValue(encoder.encode(JSON.stringify(s)).length<=1700000,'capacity');
   return s;
 }
@@ -346,6 +425,6 @@ export function inspect(s){
   });
   for(const r of s.seed||[])if(!add(r.api,'0'))stats.seed++;
   stats.unique=owners.size;stats.excluded=owners.size-s.count;
-  return {rev:s.rev,period:s.period,next:s.next,adult:s.adult,count:s.count,stats,duplicates:stats.duplicates,changed:s.changed,history:s.history,
+  return {rev:s.rev,undo:undoInfo(s.undo),period:s.period,next:s.next,adult:s.adult,count:s.count,stats,duplicates:stats.duplicates,changed:s.changed,history:s.history,
     sources,rows:rows.map(({hits,...row})=>row),released:released(s,rows,owners)};
 }
