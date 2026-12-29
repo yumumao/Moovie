@@ -16,6 +16,7 @@ export function page(nonce){return `<!doctype html><html lang="zh-CN"><head><met
 @media(max-width:720px){.route .actions{justify-content:start;max-width:none}.route .num{align-self:flex-start}.route .actions button,.pick button{font-size:13px;padding:7px}.item .tags{grid-column:2/-1}.item .grow>label{grid-column:2/-1}.item{grid-template-columns:auto minmax(0,1fr)}.item .grow>*{max-width:100%}.filters select{flex:1;max-width:none;min-width:115px}.filters .between{align-items:stretch}.filters .pick .flex{width:100%}#stats{gap:4px 12px}.route .flex b{min-width:0}nav{gap:2px}nav button{padding:7px}}
 #orderHint{margin-top:6px}#orderHint.preview,.route .next{color:var(--accent);font-weight:600}.route .next{white-space:nowrap}.route .pick-route{display:flex;align-items:center;gap:5px;flex:none}.pick-route input{margin:0}.row .status:not(:empty){display:flex;align-items:center;flex-wrap:wrap;gap:2px 14px;flex-basis:100%;overflow-wrap:anywhere}.advice{font-size:13px;color:var(--muted)}.warn .advice{color:inherit}
 @media(max-width:720px){.route .pick-route{align-self:flex-start}.route .grow{min-width:0}.route .num{min-width:16px}.route .next{white-space:normal}.route .actions{width:100%}#released .filters button{padding:7px;font-size:13px}#released .filters .pick{margin-top:10px}}
+#note{overflow-wrap:anywhere}.tags .review-allow{margin-left:auto;padding:6px 10px;color:var(--accent);background:var(--tint);font-size:13px}.tags .review-allow:hover{border-color:var(--accent)}
 #resourceDialog{width:min(540px,94vw)}#resourceForm label{display:block;margin-top:10px}#resourceForm input{margin:3px 0}#resourceError{margin:6px 0}.review-links button{font-size:13px;padding:5px 10px}.route .actions{max-width:308px}.route .actions button{flex:none}
 </style></head><body><main>
 <form id="login" class="panel" hidden><div class="brand"><span class="mark">M</span><h1>Moovie</h1></div><h2 class="line">私人订阅管理</h2>
@@ -31,7 +32,7 @@ export function page(nonce){return `<!doctype html><html lang="zh-CN"><head><met
 <section class="panel" id="sources"><div class="between"><h2>订阅来源</h2><div class="flex"><select id="feedSort" aria-label="来源列表排序"></select><button id="add">＋ 添加来源</button></div></div>
 <p class="line">按来源优先级合并。去重按接口线路计算，与屏蔽分开统计。更新失败时沿用该来源上次成功的清单。</p><div id="feeds"></div></section>
 <section class="panel" id="resources" hidden><div class="between"><h2>资源审核</h2><button id="reviewAdd">＋ 手动添加资源</button></div><p id="policy"></p>
-<p>勾选后可批量操作。资源链接与网站链接在新标签页打开。</p>
+<p>点「放行此网址」只处理这一行；勾选多行后用「放行所选」批量处理。</p>
 <div class="filters"><div class="flex"><input type="search" id="search" placeholder="搜索名称、接口或网站" aria-label="搜索名称、接口或网站"><select id="scope" aria-label="审核状态"><option value="pending">未人工审核</option><option value="similar">待审核 · 名称相似</option><option value="exclude">屏蔽情况 · 已排除</option><option value="adult">成人网址</option><option value="manual">手动屏蔽（永久）</option><option value="temporary">暂时屏蔽</option><option value="accepted">已放行</option><option value="all">全部资源</option></select><select id="from" aria-label="所属来源"></select><select id="rowSort" aria-label="审核列表排序"></select></div>
 <div class="between pick"><label class="sub"><input type="checkbox" id="all"><span id="totals"></span></label><div class="flex"><button id="checkSelected">测试所选</button><button id="mark">改成人标记</button><button id="pause">暂时屏蔽</button><button id="block" class="bad">永久屏蔽</button><button id="allow" class="primary" hidden>放行所选</button></div></div></div><div id="rows"></div></section>
 <section class="panel" id="released" hidden><div class="between"><h2>实际放行</h2><div class="flex"><span id="routeCount" class="pill"></span><button id="addResource">＋ 手动添加资源</button></div></div>
@@ -238,6 +239,13 @@ const client=String.raw`(()=>{
     if(!review&&r.auto)bar.append(el('span','pill','自动放行'));
     if(r.adult || review || r.mark!=null)bar.append(el('span',r.adult?'pill bad adult-tag':'pill quiet',r.adult?'成人':'非成人'));
     if(r.mark!=null)bar.append(el('small','','人工标记'));
+    if(review&&r.state!=='accepted'){
+      const note=r.apis.length?'仅处理 '+r.id+' 的 '+r.apis.length+' 条线路。':
+        '仅解除 '+r.id+' 的屏蔽。当前没有可用线路，来源恢复后按放行决定合并。';
+      // Use this row's target, never the checkbox selection or its display name.
+      bar.append(button(r.apis.length?'放行此网址':'解除此网址屏蔽',
+        ()=>decide('allow',[r.id],note+'其他勾选项不受影响。'),'review-allow'));
+    }
     return bar;
   }
   function inScope(r,filter){
@@ -263,8 +271,7 @@ const client=String.raw`(()=>{
       reviewLinks(body,r.links,true);
       if(r.similar&&r.state==='pending'){
         const tools=el('div','flex'),note='仅处理 '+r.id+' 的 '+r.apis.length+' 条线路。';
-        tools.append(button('放行此网址',()=>decide('allow',[r.id],note)),
-          button('永久屏蔽此网址',()=>decide('block',[r.id],note),'bad'));
+        tools.append(button('永久屏蔽此网址',()=>decide('block',[r.id],note),'bad'));
         body.append(tools);
       }
       line.append(input,body);panel.append(line);
