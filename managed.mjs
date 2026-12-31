@@ -1,6 +1,6 @@
 // Staged entry point for the management edition. No request can select a DO name or internal route.
 import {matches, category, decodeFormat2} from './worker.mjs';
-import {apply,start,inspect,testSource} from './catalog.mjs';
+import {apply,start,inspect,testSource,upgradeCatalog} from './catalog.mjs';
 import {page} from './admin-ui.mjs';
 import {savedRoutes,checkRoutes} from './route-check.mjs';
 
@@ -47,7 +47,15 @@ function report(s){
 export class CatalogStore {
   constructor(ctx,env){this.storage=ctx.storage;this.env=env;this.busy=false;}
   async load(){
-    const saved=await this.storage.get('catalog');if(saved!==undefined)return saved;
+    const saved=await this.storage.get('catalog');
+    if(saved!==undefined){
+      // Reuse only a legacy conversion of this storage revision until the first real write.
+      // A manual-only installation may serve many subscription reads before that happens.
+      if(this.legacy && this.legacy.rev===saved.rev)return this.legacy.view;
+      const view=upgradeCatalog(saved,epoch());
+      this.legacy=view===saved?null:{rev:saved.rev,view};
+      return view;
+    }
     // No preloaded sources, and no cold read can overwrite a concurrent first write.
     return start(epoch());
   }

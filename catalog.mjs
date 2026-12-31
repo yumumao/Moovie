@@ -155,10 +155,8 @@ function classify(s){
     if(groups.has(id)||(type==='adult'&&targets.has(id)))continue;
     groups.set(id,{id,names,sources:[],apis:[],links:[]});
   }
-  for(const [id,names] of Object.entries(s.paused||{}))if(!groups.has(id))groups.set(id,{id,names,sources:[],apis:[],links:[]});
-  // Temporary and manual adult decisions are also useful references, but
-  // only the selected target gets their actual status and content label.
-  const hintsOnly=Object.entries(s.paused||{}).map(([id,names])=>({id,names}));
+  // Manual adult labels are review hints, not cross-link decisions.
+  const hintsOnly=[];
   for(const [id,mark] of Object.entries(s.marks||{})){
     if(mark.adult&&groups.has(id)&&!s.exceptions[id]?.includes(mark.token))hintsOnly.push(groups.get(id));
   }
@@ -187,25 +185,28 @@ function classify(s){
       if(rule.type==='adult')adult=true;
       if(!except)hits.push({token:rule.token,type:rule.type,exact:true,reason:'网址一致 · '+rule.names[0]});
     }
-    const permanent=Boolean(s.blocks[row.id]), paused=Boolean(s.paused?.[row.id]);
+    const permanent=Boolean(s.blocks[row.id]);
     const adultHit=hits.some(h=>h.type==='adult');
-    const kind=permanent?'manual':paused?'temporary':adultHit?'adult':s.approved[row.id]&&!hints.length?'accepted':'pending';
-    const auto=!s.adult && !permanent && kind!=='accepted';
-    const state=auto?'accepted':['manual','temporary'].includes(kind)?'blocked':kind;
-    const reasons=hits.slice(0,3).map(h=>(h.type==='adult'?'成人网址 · ':'手动屏蔽规则 · ')+h.reason);
-    if(paused)reasons.unshift('已手动暂时屏蔽，放行后解除');
-    if(kind==='pending')for(const other of hintsOnly){
+    if(!permanent&&!s.approved[row.id])for(const other of hintsOnly){
       if(other.id!==row.id&&other.names.some(n=>row.names.some(m=>similar(m,n))))hints.push(other.names[0]);
     }
+    // A pending link stays pending even if its label or feed classification changes later.
+    const pending=s.pendingReview[row.id] || hints.length>0 || (!s.approved[row.id]&&!adultHit);
+    const kind=permanent?'manual':pending?'pending':adultHit?'adult':'accepted';
+    const auto=!s.adult && kind==='adult';
+    const state=auto?'accepted':permanent?'blocked':kind;
+    const reasons=hits.slice(0,3).map(h=>(h.type==='adult'?'成人网址 · ':'手动屏蔽规则 · ')+h.reason);
     const near=kind==='pending'&&hints.length>0;
     if(near)reasons.push('名称相似，网址不同 · 请单独审核（参考：'+unique(hints).slice(0,3).join('、')+'）');
-    if(!row.apis.length && !permanent && !paused && (state==='accepted'||!hits.length))continue;
-    result.push({...row,relay:destination!==row.id,added:s.firstSeen?.routes[row.id]??0,state,kind,permanent,paused,adult,mark,auto,similar:near,hits,reason:reasons.join('；')});
+    if(!row.apis.length && !permanent && (state==='accepted'||!hits.length))continue;
+    result.push({...row,relay:destination!==row.id,added:s.firstSeen?.routes[row.id]??0,state,kind,permanent,adult,mark,auto,similar:near,hits,reason:reasons.join('；')});
   }
   return result;
 }
 function rebuild(s,now){
   const decisions=classify(s);
+  // Remember pending links across later relabels, disappearance, and re-import.
+  for(const r of decisions)if(r.kind==='pending' && r.apis.length)s.pendingReview[r.id]=true;
   const allowed=new Set(decisions.filter(r=>r.state==='accepted').map(r=>r.id));
   const paths=new Set(),routes=[];let duplicates=0;
   for(const {api,name,detail,key} of entries(s)){
@@ -247,7 +248,7 @@ function rebuild(s,now){
 function makeSource(id,name,url){return {id,name,url,enabled:true,rows:[],format:'',skipped:0,error:null,last:0,attempt:0}}
 export function start(now){
   return {rev:0,period:28800,next:(Math.floor(now/28800)+1)*28800,adult:true,history:[],seed:null,text:'',
-    reviewByRoute:true,sources:[],count:0,duplicates:0,approved:{},blocks:{},flags:{},exceptions:{},holds:{},
+    reviewByRoute:true,pendingReview:{},sources:[],count:0,duplicates:0,approved:{},blocks:{},flags:{},exceptions:{},holds:{},
     firstSeen:{routes:{},targets:{}},scheduled:0,success:0,attempt:0,changed:0,failures:0};
 }
 function rememberFlag(s,row){
@@ -365,12 +366,7 @@ function decide(s,cmd){
       if(r.kind==='adult' && cmd.mark!==true)delete s.approved[id];
     }
     if(cmd.action==='mark')continue;
-    s.paused??={};
-    if(cmd.action==='pause'){
-      requireValue(s.adult && !r.permanent && r.sources.length);
-      s.paused[id]=r.names;continue;
-    }
-    delete s.paused[id];
+    delete s.pendingReview[id];
     if(cmd.action==='block'){
       s.blocks[id]={names:r.names,token:crypto.randomUUID()};delete s.approved[id];delete s.exceptions[id];
     }else{
@@ -410,7 +406,7 @@ function inverse(before,after,action){
   }
   // Map values are never null. A null entry removes a key added by this edit,
   // including an inferred hold, a new first-seen date or an adult rule token.
-  for(const name of ['approved','blocks','flags','holds','paused','marks','exceptions','renames','routes','targets','manual','overrides']){
+  for(const name of ['approved','blocks','flags','holds','pendingReview','marks','exceptions','renames','routes','targets','manual','overrides']){
     if(!sourceEdit&&!resourceActions.includes(action)&&['flags','routes','targets'].includes(name))continue;
     const prev=decisionMap(before,name)||{},next=decisionMap(after,name)||{};
     for(const id of new Set([...Object.keys(prev),...Object.keys(next)])){
@@ -446,16 +442,44 @@ function undoInfo(step){
   if(!step)return null;
   const {action,items,at,redo,count,adult}=step;return {action,items,at,redo,count,adult};
 }
+// Convert in memory before any admin or subscription read. Persist only with the next
+// normal write, so a read never races a refresh or overwrites another request.
+function normalizedSnapshot(saved,now){
+  const s=byRoute(structuredClone(saved));
+  s.pendingReview??={};
+  for(const [id,names] of Object.entries(s.paused||{})){
+    // A stable token also lets the old and new sides of an undo compare equal.
+    s.blocks[id]??={names,token:'legacy-pause:'+id};
+    delete s.approved[id];delete s.exceptions[id];
+  }
+  delete s.paused;
+  rebuild(s,now);
+  return s;
+}
+export function upgradeCatalog(saved,now){
+  if(saved.reviewByRoute && saved.pendingReview && !saved.paused)return saved;
+  const current=normalizedSnapshot(saved,now);
+  // Old patches describe the grouped/paused maps. Normalize both sides instead of
+  // replaying their changes on a different schema, including for a pending redo.
+  if(saved.undo){
+    const previous=structuredClone(saved),step=saved.undo;
+    restorePatch(previous,step.patch,now);
+    const before=normalizedSnapshot(previous,now);
+    const action=step.action==='pause'?'block':step.action;
+    const patch=inverse(before,current,action);
+    if(Object.keys(patch).length)current.undo={...step,action,patch,count:before.count,adult:before.adult};
+    else delete current.undo;
+  }
+  if(current.text!==saved.text)current.rev++; // A stale reorder must not target different slots.
+  return current;
+}
 export async function apply(old,cmd,now,read=fetchSource){
+  old=upgradeCatalog(old,now);
   if(cmd.action==='tick'&&(!old.period||now<old.next||!active(old).length))return old;
   if(!old.firstSeen){old={...old};rememberDates(old,0);}
-  // A pre-upgrade undo must restore the old grouped decision before splitting
-  // it. Its inverse (redo) is then recorded as normal per-route changes.
-  const original=old;
-  old=byRoute(old);
   const sync=cmd.action==='refresh'||cmd.action==='tick';
   const restoring=cmd.action==='undo'||cmd.action==='redo';
-  let s=structuredClone(restoring?original:old);
+  const s=structuredClone(old);
   const x=s.sources.find(r=>r.id===cmd.id);
   let ok=0,failed=0;
   switch(cmd.action){
@@ -475,7 +499,7 @@ export async function apply(old,cmd,now,read=fetchSource){
     }
     case 'undo':case 'redo':
       requireValue(s.undo && s.undo.redo===(cmd.action==='redo'),'unavailable');
-      restorePatch(s,s.undo.patch,now);s=byRoute(s);break;
+      restorePatch(s,s.undo.patch,now);break;
     case 'save': {
       const url=sourceUrl(cmd.url);requireValue(typeof cmd.name==='string' && cmd.name.trim() && cmd.name.length<=48);
       requireValue(!s.sources.some(r=>r!==x && r.url===url),'duplicate');
@@ -504,7 +528,7 @@ export async function apply(old,cmd,now,read=fetchSource){
       requireValue(typeof cmd.adult==='boolean'&&periods.includes(cmd.period));s.adult=cmd.adult;
       if(s.period!==cmd.period){s.period=cmd.period;s.next=s.period?Math.ceil((now+s.period)/900)*900:0;}break;
     case 'rename': case 'position': case 'reorder':editRoute(s,cmd);break;
-    case 'mark': case 'pause': case 'block': case 'allow':decide(s,cmd);break;
+    case 'mark': case 'block': case 'allow':decide(s,cmd);break;
     default:
       if(!resourceActions.includes(cmd.action))throw Error('Bad action');
       editResource(s,cmd);
@@ -519,9 +543,9 @@ export async function apply(old,cmd,now,read=fetchSource){
   else {
     const action=restoring?old.undo.action:cmd.action;
     const patch=inverse(old,s,action);
-    if(!Object.keys(patch).length)return original;
+    if(!Object.keys(patch).length)return old;
     const items=restoring?old.undo.items:action==='reorder'?cmd.positions.length:
-      ['allow','block','pause','mark'].includes(action)?unique(cmd.ids).length:1;
+      ['allow','block','mark'].includes(action)?unique(cmd.ids).length:1;
     s.undo={action,items,at:now,redo:cmd.action==='undo',count:old.count,adult:old.adult,patch};
     if(restoring)event.target=action;
   }
@@ -532,7 +556,7 @@ export async function apply(old,cmd,now,read=fetchSource){
   return s;
 }
 export function inspect(s){
-  s=byRoute(s);
+  s=upgradeCatalog(s,s.changed||s.success||0);
   const rows=classify(s),owners=new Map();
   const stats={raw:0,skipped:0,duplicates:0,unique:0,seed:0,excluded:0};
   function add(api,id){

@@ -40,7 +40,7 @@ const alias={...first,name:'银河别名',api:first.api.slice(0,-1)};
 async function legacyPair(){
  const s=await refresh(boot(),json(first),text(gateway),raw(alias));
  // Snapshot from the target-based version, before any per-link decisions.
- delete s.reviewByRoute;
+ delete s.reviewByRoute;delete s.pendingReview;
  s.blocks={'a.example.org/api':{names:[first.name,gateway.name,alias.name],token:'deny'}};
  s.approved={};s.text='';s.count=0;
  return s;
@@ -73,10 +73,10 @@ test('legacy approval, adult exception, temporary block and pre-upgrade undo are
  const again=await apply(active,{action:'redo'},502);assert.equal(again.count,0);
  const one=await decide(again,'relay','allow');assert.equal(one.count,1);assert(inspect(one).released[0].adult);
  const paused={...old,approved:{[id]:true},blocks:{},paused:{[id]:[first.name]},exceptions:{[id]:['flag','adult']}};
- const onePaused=await decide(paused,'a','allow');assert.equal(onePaused.count,1);assert.equal(get(onePaused,'relay').kind,'temporary');
+ const onePaused=await decide(paused,'a','allow');assert.equal(onePaused.count,1);assert.equal(get(onePaused,'relay').kind,'manual');
  const extra={...gateway,api:gateway.api.replace('relay.','alt.')};
  const more=await refresh(onePaused,json(first),text(gateway),raw(extra));
- assert.equal(more.count,1);assert.equal(get(more,'alt').kind,'adult');
+ assert.equal(more.count,1);assert.equal(get(more,'alt').kind,'pending');assert(get(more,'alt').adult);
 });
 test('a new relay is not approved by a direct link and selection survives disappearance and reappearance',async()=>{
  let s=await refresh(boot(),json(first),text(gateway),raw(first));
@@ -142,11 +142,11 @@ test('legacy name-only holds move to pending without publishing; explicit choice
  const denied=await decide(allowed,'d','block');assert.equal(get(denied,'c').state,'accepted');assert.equal(get(denied,'d').kind,'manual');
 });
 
-test('temporary exclusion and manual adult labels also hint without cascading to unrelated URLs',async()=>{
+test('manual exclusion and manual adult labels also hint without cascading to unrelated URLs',async()=>{
  const copy=site('银河星空官方','c');
  const s=await refresh(boot(),json(first),text(other),raw(copy));
- const paused=await decide(s,'a','pause');assert(get(paused,'c').similar);assert.equal(get(paused,'c').kind,'pending');
- const approved=await decide(paused,'c','allow');assert.equal(get(approved,'a').kind,'temporary');
+ const blocked=await decide(s,'a','block');assert(get(blocked,'c').similar);assert.equal(get(blocked,'c').kind,'pending');
+ const approved=await decide(blocked,'c','allow');assert.equal(get(approved,'a').kind,'manual');
  const tagged=await apply(s,{action:'mark',ids:[get(s,'a').id],mark:true},900);
  assert.equal(get(tagged,'a').kind,'adult');assert(get(tagged,'c').similar);assert.equal(get(tagged,'c').kind,'pending');
  assert(!get(tagged,'c').adult);assert.equal(get(await decide(tagged,'a','allow'),'c').similar,false);
@@ -174,25 +174,77 @@ test('review keeps actual paired resource and website URLs for each route, never
 });
 
 const filter=(s,adult)=>apply(s,{action:'settings',adult,period:s.period},1000+s.rev);
-test('filter off is a reversible view of every non-permanent target, even if new, temporary or adult',async()=>{
+test('filter off only releases adult-only exclusions, never pending, similar or manually blocked routes',async()=>{
  const adult={...site('远洋乐园','c'),adult:true}, pending=site('玉石翡翠','d'), alias=site('银河星空官方','e');
  let s=await refresh(boot(),json(first),text(other),raw(adult,pending,alias));
- s=await decide(s,'a','block');s=await decide(s,'b','pause');
- const reasons=s=>['a','b','c','d','e'].map(k=>get(s,k).kind);
- assert.deepEqual(reasons(s),['manual','temporary','adult','pending','pending']);
- assert.equal(names(s).length,0);
- s=await filter(s,false);assert.equal(names(s).length,4);
- assert.equal(get(s,'a').state,'blocked');assert.equal(get(s,'c').adult,true);
- assert.equal(inspect(s).released.filter(x=>x.adult).length,1);
- assert.equal(get(s,'b').auto,true);assert.equal(get(s,'e').state,'accepted');
- await assert.rejects(decide(s,'a','pause'));
+ s=await decide(s,'a','block');
+ const reasons=()=>['a','b','c','d','e'].map(k=>get(s,k).kind);
+ assert.deepEqual(reasons(),['manual','accepted','adult','pending','pending']);
+ assert.deepEqual(names(s),[other.name]);
+ s=await filter(s,false);assert.deepEqual(names(s),[other.name,adult.name]);
+ assert(get(s,'c').auto);assert(get(s,'e').similar);assert(!get(s,'d').auto);
+ assert.equal(get(s,'a').state,'blocked');assert.equal(get(s,'d').state,'pending');
+ assert.equal(get(s,'e').state,'pending');assert.equal(inspect(s).stats.excluded,3);
  const f=site('新天地','f');s=await refresh(s,json(first),text(other),raw(adult,pending,alias,f));
- assert.equal(get(s,'f').state,'accepted');assert.equal(names(s).length,5);
+ assert.equal(get(s,'f').state,'pending');assert.equal(s.count,2);
+ const manual=await resource(s,'addResource',site('手动添加','g'));assert.equal(get(manual,'g').state,'pending');
+ const edited=await resource(s,'editResource',{previous:other.api,...site('新地址','edited')});
+ assert.equal(get(edited,'edited').state,'pending');assert.deepEqual(names(edited),[adult.name]);
  s=await filter(JSON.parse(JSON.stringify(s)),true);
- assert.deepEqual(reasons(s),['manual','temporary','adult','pending','pending']);
- assert.equal(get(s,'f').state,'pending');assert.equal(names(s).length,0);
- s=await decide(s,'c','allow');assert.equal(inspect(s).released[0].adult,true);
- s=await decide(s,'b','allow');assert.equal(names(s).length,2);
+ assert.deepEqual(reasons(),['manual','accepted','adult','pending','pending']);
+ assert.equal(get(s,'f').state,'pending');assert.deepEqual(names(s),[other.name]);
+ s=await decide(s,'c','allow');s=await decide(s,'d','allow');assert.equal(s.count,3);
+ await assert.rejects(decide(s,'b','pause'));
+});
+test('manual and feed adult tags cannot promote a pending link, including after undo or reappearance',async()=>{
+ const pending=site('未审新站','j'),feed=site('海滨','k');
+ let s=await filter(await refresh(boot(),json(first),text(other),raw(pending,feed)),false);
+ s=await apply(s,{action:'mark',ids:[get(s,'j').id],mark:true},801);
+ assert.equal(get(s,'j').state,'pending');assert(get(s,'j').adult);
+ s=await refresh(s,json(first),text(other),raw(first));
+ s=await refresh(s,json(first),text(other),raw(pending,{...feed,adult:true}));
+ assert(get(s,'k').adult);assert.equal(get(s,'k').state,'pending');assert.equal(s.count,2);
+ const allowed=await decide(s,'j','allow');assert.equal(allowed.count,3);
+ const undo=await restore(allowed);assert.equal(undo.text,s.text);assert.equal(get(undo,'j').kind,'pending');
+ const redo=await restore(undo,'redo');assert.equal(redo.text,allowed.text);
+});
+test('legacy pauses merge with blocks, including missing links, old undo and redo',async()=>{
+ let s=await refresh(boot(),json(first),text(other),raw(first));
+ const id=get(s,'a').id,missing='absent.example.org/api';delete s.pendingReview;
+ s.paused={[id]:[first.name],[missing]:['已消失']};s.adult=false;
+ s.undo={action:'pause',items:1,at:502,redo:false,count:2,adult:false,patch:{entries:[['paused',id,null]]}};
+ const before=structuredClone(s),info=inspect(s);assert.deepEqual(s,before);
+ assert.equal(info.undo.action,'block');assert.equal(info.undo.count,2);assert.equal(info.count,1);
+ assert.equal(info.rows.filter(r=>r.kind==='manual').length,2);assert.deepEqual(info.released.map(r=>r.api),[other.api]);
+ const undone=await restore(s);assert.equal(undone.count,2);assert(!undone.paused);assert(undone.blocks[missing]);
+ const redone=await restore(undone,'redo');assert.equal(redone.count,1);assert(redone.blocks[id]);
+ const allowed=await decide(s,'a','allow');assert(!allowed.paused);assert.equal(allowed.count,2);
+ assert.equal((await restore(allowed)).text,redone.text);
+ const back=await refresh(redone,json(first),text(other),raw(site('回来','absent')));
+ assert.equal(get(back,'absent').kind,'manual');assert.equal(back.count,1);
+});
+test('an old allow or redo that restores a pause becomes a manual block even with filtering off',async()=>{
+ const s=await refresh(boot(),json(first),text(other),raw(first));
+ const id=get(s,'a').id;delete s.pendingReview;s.adult=false;
+ for(const redo of [true,false]){
+   s.undo={action:redo?'pause':'allow',items:1,at:501,redo,count:2,adult:false,patch:{entries:[['paused',id,[first.name]]]}};
+   const info=inspect(s);assert.equal(info.undo.count,1);assert.equal(info.undo.action,redo?'block':'allow');
+   const next=await restore(s,redo?'redo':'undo');assert.deepEqual(names(next),[other.name]);
+   assert(!next.paused);assert.equal(get(next,'a').kind,'manual');
+   assert.equal((await restore(next,redo?'undo':'redo')).text,s.text);
+ }
+});
+test('a similar link with adult evidence cannot skip review through settings, refresh, undo or redo',async()=>{
+ const twin={...site('银河星空官方','c'),adult:true};
+ let s=await decide(await refresh(boot(),json(first),text(other),raw(first)),'a','block');
+ s=await refresh(s,json(first),text(other),raw(twin));
+ assert(get(s,'c').similar);assert(get(s,'c').adult);assert.equal(get(s,'c').kind,'pending');
+ const off=await filter(s,false);assert.equal(off.text,s.text);
+ const undo=await restore(off);assert(undo.adult);assert.equal(undo.text,s.text);
+ const redo=await restore(undo,'redo');assert(!redo.adult);assert.equal(redo.text,s.text);
+ const synced=await apply(redo,{action:'tick'},redo.next,source(json(first),text(other),raw({...twin,name:'后来改名'})));
+ assert.equal(get(synced,'c').state,'pending');assert.deepEqual(names(synced),[other.name]);
+ const allowed=await decide(synced,'c','allow');assert.equal(allowed.count,2);assert.equal((await filter(allowed,true)).count,2);
 });
 test('released rows are exactly what the player sees; route aliases and ordering survive exclusions and refresh',async()=>{
  const relay={...first,key:'relay',api:'https://relay.example.org/?url='+encodeURIComponent(first.api)};
@@ -204,7 +256,7 @@ test('released rows are exactly what the player sees; route aliases and ordering
  s=await edit('rename',{name:'  我的频道  '});s=await edit('position',{position:1});
  assert.equal(names(s)[0],'我的频道');assert.deepEqual(list().map(r=>r.name),names(s));
  await assert.rejects(edit('rename',{name:'<bad>'}));await assert.rejects(edit('position',{position:4}));
- s=await decide(s,'b','pause');assert.equal(list().length,2);
+ s=await decide(s,'b','block');assert.equal(list().length,2);
  await assert.rejects(edit('rename',{name:'隐藏项'}));
  s=await refresh(JSON.parse(JSON.stringify(s)),json(first),text(other,relay),raw(first));
  s=await decide(s,'b','allow');assert.equal(list()[0].name,'我的频道');
@@ -217,12 +269,12 @@ test('adult labels may be set during a block and edited later without releasing 
  let s=await refresh(boot(),json(first),text(other),raw({...other,tags:['成人']}));
  const act=(code,action,mark)=>apply(s,{action,ids:[get(s,code).id],mark},300+s.rev);
  s=await act('a','block',true);assert.equal(get(s,'a').kind,'manual');assert(get(s,'a').adult);
- s=await act('b','pause',false);assert.equal(get(s,'b').kind,'temporary');assert(!get(s,'b').adult);
+ s=await act('b','block',false);assert.equal(get(s,'b').kind,'manual');assert(!get(s,'b').adult);
  s=await act('a','mark',false);assert(get(s,'a').permanent);assert(!get(s,'a').adult);
  s=await act('a','mark',true);s=await filter(s,false);
- assert.deepEqual(names(s),[other.name]);assert(get(s,'a').adult);
- s=await act('b','mark',null);assert(inspect(s).released[0].adult);
- s=await filter(s,true);assert(get(s,'b').paused);assert(get(s,'a').permanent);
+ assert.deepEqual(names(s),[]);assert(get(s,'a').adult);
+ s=await act('b','mark',null);assert(get(s,'b').adult);assert.equal(s.count,0);
+ s=await filter(s,true);assert.equal(get(s,'b').kind,'manual');assert(get(s,'a').permanent);
  s=await act('a','allow');assert(get(s,'a').adult);assert(inspect(s).released[0].adult);
  s=await refresh(JSON.parse(JSON.stringify(s)),json(first),text(other),raw(first));
  assert(get(s,'a').adult);assert.equal(get(s,'a').state,'accepted');
@@ -234,10 +286,10 @@ test('marking alone cannot undo a block, approve a new target, or disable a name
  let s=await refresh(boot(),json(first),text(other),raw(copy,fresh,{...other,adult:true}));
  const mark=(key,value)=>apply(s,{action:'mark',ids:[get(s,key).id],mark:value},900+s.rev);
  s=await decide(s,'a','block');s=await mark('c',false);assert.equal(get(s,'c').kind,'pending');
- s=await mark('d',true);assert.equal(get(s,'d').kind,'adult');
+ s=await mark('d',true);assert.equal(get(s,'d').kind,'pending');assert(get(s,'d').adult);
  s=await mark('d',false);assert.equal(get(s,'d').kind,'pending');
  s=await mark('b',false);assert.equal(get(s,'b').kind,'pending');assert(!get(s,'b').adult);
- s=await mark('b',null);assert.equal(get(s,'b').kind,'adult');assert(get(s,'b').adult);
+ s=await mark('b',null);assert.equal(get(s,'b').kind,'pending');assert(get(s,'b').adult);
  s=await decide(s,'b','allow');assert(get(s,'b').adult);assert.equal(get(s,'b').state,'accepted');
  s=await mark('b',true);assert.equal(get(s,'b').state,'accepted');
  s=await mark('b',true);assert.equal(get(s,'b').state,'accepted');assert.equal(get(s,'b').mark,true);
@@ -278,7 +330,7 @@ test('one step reverts the entire review decision, including manual marks, excep
  const allow=await apply(again,{action:'allow',ids:[a,b,get(again,'c').id]},308);
  assert.equal(allow.count,3);const revoked=await restore(allow);
  assert.deepEqual(inspect(revoked).rows,inspect(again).rows);assert.deepEqual(revoked.exceptions,again.exceptions);
- const newer=await apply(restored,{action:'pause',ids:[b],mark:false},309);
+ const newer=await apply(restored,{action:'block',ids:[b],mark:false},309);
  await assert.rejects(restore(newer,'redo'),/unavailable/);assert.equal((await restore(newer)).text,s.text);
 });
 test('source changes, aliases, position, settings and labels are reversible without extra reads',async()=>{
@@ -336,8 +388,8 @@ test('applying a preview permutes only its slots, survives refresh, and is a sin
  assert.equal(sorted.rev,s.rev+1);assert.equal(inspect(sorted).undo.items,3);
  const undo=await restore(sorted);assert.equal(undo.text,s.text);
  const redo=await restore(undo,'redo');assert.equal(redo.text,sorted.text);
- const paused=await decide(redo,'b','pause');
- const full=await apply(paused,{action:'reorder',positions:[4,3,2,1]},250);
+ const blocked=await decide(redo,'b','block');
+ const full=await apply(blocked,{action:'reorder',positions:[4,3,2,1]},250);
  assert.deepEqual(names(full),[c.name,d.name,first.name,e.name]);
  const next=await refresh(JSON.parse(JSON.stringify(full)),json(c,other,first,site('新站','f')),text(d),raw(e));
  assert.equal(next.text,full.text);assert.equal(get(next,'f').state,'pending');

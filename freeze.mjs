@@ -7,6 +7,8 @@ export class CatalogStore {
   constructor(ctx){this.storage=ctx.storage;}
   async fetch(request){
     const s=await this.storage.get('catalog');
+    // A pre-upgrade cache built with filtering off can include pending or paused links.
+    if(s?.adult===false && (!s.pendingReview || s.paused))return empty(503);
     if(!(s?.count>0 && typeof s.text==='string' && /^[1-9A-HJ-NP-Za-km-z]{1,32768}$/.test(s.text)))return empty(503);
     return new Response(request.method==='HEAD'?null:s.text,{headers:{...headers,
       'Content-Type':'text/plain; charset=UTF-8','X-Sub-State':'stale','X-Sub-Error':'storage'}});

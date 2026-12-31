@@ -108,6 +108,8 @@ test('emergency read-only entry keeps decisions, cannot reseed, update, or accep
  assert.equal((await read(admin)).status,404);assert.equal((await read(sub,'POST')).status,404);
  assert.equal((await read('/sub/'+'f'.repeat(64))).status,404);
  assert.equal(await (await read(sub,'HEAD')).text(),'');
+ data.set('catalog',{text:seed,count:1,adult:false,paused:{}});assert.equal((await read(sub)).status,503);
+ data.set('catalog',{text:seed,count:1,adult:false,pendingReview:{}});assert.equal(await (await read(sub)).text(),seed);
  data.set('catalog',{text:'',count:0});assert.equal((await read(sub)).status,503);
  await freeze.scheduled({},env);assert.equal(writes,0);
 });
@@ -261,4 +263,26 @@ test('a single legacy blocked link selection survives restart and is the only Mo
    assert.equal((await post({action:'undo',rev:next.rev},cookie)).status,200);
    for(const path of [sub,sites,index])assert.equal((await call(path)).status,503);
  }
+});
+
+test('old cached unreviewed and paused links are excluded on the first request, before a write or refresh',async()=>{
+ const {data,env,post,login,call,sub}=fixture(),cookie=await login();
+ const s=data.get('catalog');delete s.pendingReview;s.adult=false;
+ const b={...row,key:'other',name:'Other',api:'https://other.example.org/api'};
+ const c={...row,key:'third',name:'Third',api:'https://third.example.org/api'};
+ s.seed=[row,b,c];s.count=3;s.approved['other.example.org/api']=true;
+ s.paused={'other.example.org/api':['Other']};
+ s.text=pack({cache_time:7200,api_site:Object.fromEntries(s.seed.map(({key,...r})=>[key,r]))});
+ const before=structuredClone(s),tv='/tvbox/'+env.SUB_KEY;
+ assert.deepEqual(decodeFormat2(await (await call(sub)).text()).map(r=>r.api),[row.api]);
+ assert.deepEqual((await (await call(tv)).json()).sites.map(r=>r.api),[row.api]);
+ const info=await (await post({action:'state'},cookie)).json();
+ assert.equal(info.count,1);assert.deepEqual(info.rows.map(r=>r.state),['accepted','blocked','pending']);
+ assert.deepEqual(data.get('catalog'),before);
+ assert.equal((await post({action:'block',ids:[info.rows[0].id],rev:before.rev},cookie)).status,409);
+ assert.equal((await post({action:'pause',ids:[info.rows[0].id],rev:info.rev},cookie)).status,422);
+ assert.deepEqual(data.get('catalog'),before);
+ assert.equal((await post({action:'block',ids:[info.rows[0].id],rev:info.rev},cookie)).status,200);
+ assert(!data.get('catalog').paused);assert(data.get('catalog').blocks['other.example.org/api']);
+ for(const p of [sub,tv,'/tvbox-list/'+env.SUB_KEY])assert.equal((await call(p)).status,503);
 });
