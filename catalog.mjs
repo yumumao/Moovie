@@ -75,18 +75,87 @@ export function parseSource(body) {
 }
 const active=s=>s.sources.filter(x=>x.enabled);
 const manualRows=s=>Object.values(s.manual||{}).sort((a,b)=>a.rank-b.rank);
-function effective(s,row){
-  if(!s.overrides)return row;
-  const origin=identity(row.api),override=s.overrides[origin];
-  return {...row,...override,origin,corrected:Boolean(override)};
+// Retain the actual feed entry for diagnostics. Never match a replacement by name
+// alone: a unique, stable key must belong to the same feed and route type.
+function pinCorrection(s,id,fix){
+  if(fix.pins?.length)return;
+  fix.pins=[];
+  for(const src of s.sources){
+    for(const r of src.rows){
+      if(identity(r.api)!==id)continue;
+      fix.original??=r.api;
+      fix.pins.push({feed:src.id,key:r.key,format:src.format,name:r.name,
+        stable:src.rows.filter(x=>x.key===r.key).length===1});
+    }
+  }
+  fix.original??=s.seed?.find(r=>identity(r.api)===id)?.api;
+  fix.token??=crypto.randomUUID();
 }
-// Local entries take precedence over a matching feed. Never modify the cached
-// feed itself: a future refresh must not erase a correction or prevent reset.
+function corrections(s){
+  const fixes=Object.entries(s.overrides||{}),map=new Map(fixes.map(([id])=>[id,id]));
+  if(!fixes.length)return map;
+  const feeds=new Map();
+  for(const src of active(s)){
+    const routes=new Set(),keys=new Map();
+    for(const row of src.rows){
+      routes.add(identity(row.api));keys.set(row.key,keys.has(row.key)?null:row);
+    }
+    feeds.set(src.id,{routes,keys,format:src.format});
+  }
+  for(const [id,fix] of fixes){
+    // If the upstream adopts our address under a different key, retain the
+    // operator's name/detail and the ability to reset the correction.
+    const current=identity(fix.api);
+    if(!map.has(current)&&fix.pins?.some(p=>feeds.has(p.feed)))map.set(current,id);
+  }
+  for(const [id,fix] of fixes)for(const pin of fix.pins||[]){
+    const src=feeds.get(pin.feed),row=src?.keys.get(pin.key);
+    if(!row||!pin.stable||src.format!==pin.format||src.routes.has(id))continue;
+    const next=identity(row.api);
+    if(s.overrides[next]||Boolean(relayTarget(row.api))!==Boolean(relayTarget(fix.original))||
+       !similar(row.name,pin.name))continue;
+    // Competing claims are never resolved by source order.
+    if(map.has(next)&&map.get(next)!==id)map.set(next,null);else map.set(next,id);
+  }
+  return map;
+}
+function effective(s,row,bindings){
+  if(!s.overrides)return row;
+  const addr=identity(row.api),origin=bindings?.get(addr)||addr,override=s.overrides[origin];
+  if(!override)return {...row,origin};
+  const {name,api,detail}=override;
+  return {...row,name,api,detail,origin,corrected:true,upstream:row};
+}
 export function entries(s){
   const rows=manualRows(s).map(row=>({...row,source:'manual'}));
-  for(const src of active(s))for(const row of src.rows)rows.push({...effective(s,row),source:src.id});
-  for(const row of s.seed||[])rows.push({...effective(s,row),source:'0'});
+  const bindings=corrections(s),feeds=active(s);
+  for(const src of feeds)for(const row of src.rows)rows.push({...effective(s,row,bindings),source:src.id});
+  for(const row of s.seed||[])rows.push({...effective(s,row,bindings),source:'0'});
+  // A vanished key must not silently drop a corrected route from the subscription.
+  const seen=new Set(rows.map(r=>r.origin));
+  for(const [origin,fix] of Object.entries(s.overrides||{})){
+    if(seen.has(origin))continue;
+    const pin=fix.pins?.find(p=>feeds.some(src=>src.id===p.feed));
+    if(pin)rows.push({name:fix.name,api:fix.api,detail:fix.detail,key:pin.key,source:pin.feed,origin,corrected:true,detached:true});
+  }
   return rows;
+}
+function editableRows(s){
+  const byApi=new Map();
+  for(const r of entries(s)){
+    if(!byApi.has(r.api))byApi.set(r.api,{name:r.name,api:r.api,detail:r.detail,manual:r.source==='manual',corrected:Boolean(r.corrected)});
+    const item=byApi.get(r.api);
+    if(!item.corrected||!r.corrected)continue;
+    const fix=s.overrides[r.origin];
+    item.original=fix.original||r.upstream?.api;
+    item.token=fix.token||r.origin;
+    item.candidates??=[];
+    if(r.upstream&&!item.candidates.some(c=>c.api===r.upstream.api)){
+      const {api,detail,name}=r.upstream;
+      item.candidates.push({api,detail,name,source:r.source,blocked:Boolean(s.blocks[identity(api)])});
+    }
+  }
+  return [...byApi.values()];
 }
 // Zero means a legacy entry whose actual date was never recorded, not the last refresh.
 function rememberDates(s,now){
@@ -246,6 +315,19 @@ function rebuild(s,now){
   Object.assign(s,{text:result.text,count:result.count,duplicates});
 }
 function makeSource(id,name,url){return {id,name,url,enabled:true,rows:[],format:'',skipped:0,error:null,last:0,attempt:0}}
+const defaults={auto:true,delay:10,released:true,excluded:true,compare:true,days:3,daily:1,requireSource:true};
+function speedSettings(input){
+  requireValue(input&&typeof input==='object');
+  const limits={delay:[1,60],days:[1,30],daily:[1,48]};
+  const value={};
+  for(const key of Object.keys(defaults)){
+    const v=input[key],range=limits[key];
+    requireValue(range?Number.isInteger(v)&&v>=range[0]&&v<=range[1]:typeof v==='boolean');
+    value[key]=v;
+  }
+  requireValue(!value.auto||value.released||value.excluded);
+  return value;
+}
 export function start(now){
   return {rev:0,period:28800,next:(Math.floor(now/28800)+1)*28800,adult:true,history:[],seed:null,text:'',
     reviewByRoute:true,pendingReview:{},sources:[],count:0,duplicates:0,approved:{},blocks:{},flags:{},exceptions:{},holds:{},
@@ -277,19 +359,29 @@ function released(s,rows,owners){
     return {route,id:route,name,api,detail,added:s.firstSeen?.routes[route]??0,sources:owners.get(route)||[],mark:row?.mark??null,alias:s.renames?.[route]||'',adult:Boolean(row?.adult),auto:Boolean(row?.auto)};
   });
 }
-const resourceActions=['addResource','editResource','deleteResource','resetResource'];
+const resourceActions=['addResource','editResource','deleteResource','resetResource','adopt','keep'];
 function editResource(s,cmd){
   const adding=cmd.action==='addResource',rows=entries(s);
   const old=adding?null:rows.find(r=>r.api===cmd.previous);
   requireValue(adding||old);
   const manual=old?.source==='manual';
+  const published=s.text?decodeFormat2(s.text).map(r=>identity(r.api)):[];
+  const confirm=cmd.action==='adopt'||(cmd.action==='editResource'&&cmd.publish===true);
+  if(confirm||cmd.action==='keep')requireValue(old&&published.includes(identity(old.api)));
+  if(cmd.action==='adopt'||cmd.action==='keep'){
+    requireValue(old.corrected);
+    if(cmd.action==='keep'){s.overrides[old.origin].token=crypto.randomUUID();return;}
+    const candidate=editableRows(s).find(r=>r.api===old.api)?.candidates?.find(r=>r.api===cmd.api);
+    requireValue(candidate&&candidate.api!==old.api);
+    cmd={...cmd,name:old.name,detail:candidate.detail};
+  }
   if(cmd.action==='deleteResource'){
     requireValue(manual);delete s.manual[old.key];return;
   }
   let row;
   if(cmd.action==='resetResource'){
-    requireValue(old.corrected&&!manual);delete s.overrides[old.origin];
-    row=entries(s).find(r=>r.origin===old.origin);requireValue(row);
+    requireValue(old.corrected&&!manual&&old.upstream);delete s.overrides[old.origin];
+    row=old.upstream;
   }else{
     requireValue(typeof cmd.name==='string'&&typeof cmd.api==='string'&&typeof cmd.detail==='string');
     const api=cmd.api.trim(),url=sourceUrl(api),detail=cmd.detail.trim()||new URL(url).origin;
@@ -297,13 +389,17 @@ function editResource(s,cmd){
     const key=old?.key||'manual_'+crypto.randomUUID();
     row=checkRow({key,name:cmd.name.trim(),api,detail},true);
     const addr=identity(api);
+    if(confirm)requireValue(!s.blocks[addr],'blocked');
     if(!old||identity(old.api)!==addr)requireValue(!rows.some(r=>identity(r.api)===addr),'duplicate');
     if(adding||manual){
       const all=manualRows(s);requireValue(!adding||all.length<200,'capacity');
       (s.manual??={})[key]={...row,rank:old?.rank??((all.at(-1)?.rank||0)+1)};
     }else{
       if(['api','name','detail'].every(k=>row[k]===old[k]))return;
-      (s.overrides??={})[old.origin||identity(old.api)]={name:row.name,api,detail};
+      const id=old.origin||identity(old.api),fix={...s.overrides?.[id],name:row.name,api,detail};
+      pinCorrection(s,id,fix);
+      if(api!==old.api||confirm)fix.token=crypto.randomUUID();
+      (s.overrides??={})[id]=fix;
     }
   }
   // Access decisions and manual labels belong to the exact delivery route, never
@@ -312,6 +408,12 @@ function editResource(s,cmd){
   if(old&&identity(old.api)!==identity(row.api)){
     const prev=identity(old.api),next=identity(row.api);
     const order=s.outputOrder?.length?s.outputOrder:(s.order||[]);
+    if(confirm){
+      if(s.renames?.[prev])s.renames[next]=s.renames[prev];
+      saveOrder(s,published.map(id=>id===prev?next:id));
+      decide(s,{action:'allow',ids:[next]});
+      return;
+    }
     if(order.includes(prev))s.outputOrder=order.filter(addr=>addr!==next).map(addr=>addr===prev?next:addr);
   }
 }
@@ -386,6 +488,7 @@ function inverse(before,after,action){
   for(const key of ['adult','period','next','seed']){
     if(!same(before[key],after[key]))patch[key]=before[key];
   }
+  if(!same(before.speed||defaults,after.speed||defaults))patch.speed=before.speed||defaults;
   for(const key of ['order','outputOrder']){
     if(!same(before[key]||[],after[key]||[]))patch[key]=before[key]||[];
   }
@@ -480,6 +583,9 @@ export async function apply(old,cmd,now,read=fetchSource){
   const sync=cmd.action==='refresh'||cmd.action==='tick';
   const restoring=cmd.action==='undo'||cmd.action==='redo';
   const s=structuredClone(old);
+  if(sync||['toggle','save','remove'].includes(cmd.action)){
+    for(const [id,fix] of Object.entries(s.overrides||{}))pinCorrection(s,id,fix);
+  }
   const x=s.sources.find(r=>r.id===cmd.id);
   let ok=0,failed=0;
   switch(cmd.action){
@@ -510,6 +616,7 @@ export async function apply(old,cmd,now,read=fetchSource){
       if(x?.url===url)x.name=candidate.name;
       else {
         await readSource(s,candidate,now,read);
+        if(x)for(const fix of Object.values(s.overrides||{}))fix.pins=fix.pins.filter(p=>p.feed!==x.id);
         if(x)Object.assign(x,candidate,{enabled:x.enabled});else s.sources.push(candidate);
         ok++;
       }
@@ -521,10 +628,14 @@ export async function apply(old,cmd,now,read=fetchSource){
     }
     case 'remove':case 'toggle':
       requireValue(x);
-      if(cmd.action==='remove')s.sources=s.sources.filter(r=>r!==x);
+      if(cmd.action==='remove'){
+        s.sources=s.sources.filter(r=>r!==x);
+        for(const fix of Object.values(s.overrides||{}))fix.pins=fix.pins.filter(p=>p.feed!==x.id);
+      }
       else { if(!x.enabled)await readSource(s,x,now,read);x.enabled=!x.enabled; }
       if(!s.sources.length)s.seed=null;else requireValue(active(s).length,'last');break;
     case 'settings':
+      if(cmd.speed!==undefined)s.speed=speedSettings(cmd.speed);
       requireValue(typeof cmd.adult==='boolean'&&periods.includes(cmd.period));s.adult=cmd.adult;
       if(s.period!==cmd.period){s.period=cmd.period;s.next=s.period?Math.ceil((now+s.period)/900)*900:0;}break;
     case 'rename': case 'position': case 'reorder':editRoute(s,cmd);break;
@@ -535,6 +646,12 @@ export async function apply(old,cmd,now,read=fetchSource){
   }
   // Only legacy stores can have a seed. Never populate one on a new installation.
   if(!restoring && s.seed && active(s).filter(r=>['1','2'].includes(r.id)).every(r=>r.last))s.seed=null;
+  if(s.overrides){
+    if(sync||['toggle','save','remove'].includes(cmd.action)){
+      for(const [id,fix] of Object.entries(s.overrides))pinCorrection(s,id,fix);
+    }
+    for(const r of entries(s))if(r.corrected&&r.adult)rememberFlag(s,r);
+  }
   rememberDates(s,now);rebuild(s,now);
   const event={at:now,action:cmd.action,ok,failed,count:s.count};
   // A completed source refresh is a boundary: no older cache can replace it.
@@ -565,7 +682,7 @@ export function inspect(s){
     if(!ids.includes(id))ids.push(id);
     owners.set(route,ids);return duplicate;
   }
-  const manual=manualRows(s);
+  const manual=manualRows(s),bindings=corrections(s);
   if(manual.length)stats.manual=manual.length;
   for(const row of manual)add(row.api,'manual');
   // Count duplicates before applying policy; a blocked copy is still a duplicate.
@@ -573,17 +690,14 @@ export function inspect(s){
     let duplicates=0;
     if(x.enabled){
       stats.raw+=rows.length+x.skipped;stats.skipped+=x.skipped;
-      for(const r of rows)if(add(effective(s,r).api,x.id))duplicates++;
+      for(const r of rows)if(add(effective(s,r,bindings).api,x.id))duplicates++;
       stats.duplicates+=duplicates;
     }
     return {...x,added:x.added||0,count:rows.length,duplicates};
   });
-  for(const r of s.seed||[])if(!add(effective(s,r).api,'0'))stats.seed++;
+  for(const r of s.seed||[])if(!add(effective(s,r,bindings).api,'0'))stats.seed++;
+  for(const r of entries(s))if(r.detached){add(r.api,r.source);stats.retained=(stats.retained||0)+1;}
   stats.unique=owners.size;stats.excluded=owners.size-s.count;
-  const editable=new Map();
-  for(const r of entries(s))if(!editable.has(r.api))editable.set(r.api,{
-    name:r.name,api:r.api,detail:r.detail,manual:r.source==='manual',corrected:Boolean(r.corrected)
-  });
   return {rev:s.rev,undo:undoInfo(s.undo),period:s.period,next:s.next,adult:s.adult,count:s.count,stats,duplicates:stats.duplicates,changed:s.changed,history:s.history,
-    sources,editable:[...editable.values()],rows:rows.map(({hits,...row})=>row),released:released(s,rows,owners)};
+    sources,speed:{...defaults,...s.speed},editable:editableRows(s),rows:rows.map(({hits,...row})=>row),released:released(s,rows,owners)};
 }

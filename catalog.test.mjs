@@ -498,3 +498,53 @@ test('old missing relay remains blocked when only direct was released before it 
  const more=await refresh(one,json(first),text(gateway),raw(alias));
  assert.equal(get(more,'relay').kind,'manual');assert.deepEqual(inspect(more).released.map(r=>r.api),[first.api]);
 });
+
+const fixedSite=site('手改线路','fixed');
+const switched={...first,api:'https://next.example.org/api/'};
+const publishEdit=(s,fields=fixedSite,previous=first.api)=>apply(s,{action:'editResource',previous,...fields,publish:true},700);
+test('approved address correction keeps slot and alias across upstream changes, until explicit adoption',async()=>{
+ let s=await refresh(boot(),json(first),text(other),raw(first));
+ s=await apply(s,{action:'rename',route:get(s,'a').id,name:'置顶'},400);
+ s=await apply(s,{action:'reorder',positions:[2,1]},401);
+ const edited=await publishEdit(s);assert.deepEqual(names(edited),[other.name,'置顶']);
+ assert.equal((await restore(edited)).text,s.text);
+ const changed=await refresh(structuredClone(edited),json(switched),text(other),raw(first));
+ assert.equal(changed.text,edited.text);assert.equal(get(changed,'next'),undefined);
+ const correction=inspect(changed).editable.find(r=>r.api===fixedSite.api);
+ assert.equal(correction.original,first.api);assert.deepEqual(correction.candidates.map(r=>r.api),[switched.api,first.api]);
+ const kept=await apply(changed,{action:'keep',previous:fixedSite.api},900);assert.equal(kept.text,changed.text);
+ await assert.rejects(apply(kept,{action:'adopt',previous:fixedSite.api,api:site('其他','fake').api},901));
+ const adopted=await apply(kept,{action:'adopt',previous:fixedSite.api,api:switched.api},902);
+ assert.deepEqual(decodeFormat2(adopted.text).map(r=>r.api),[other.api,switched.api]);assert.deepEqual(names(adopted),names(edited));
+ assert.equal((await restore(adopted)).text,edited.text);
+});
+test('manual correction stays when the original disappears; a same-name different key remains separate',async()=>{
+ const s=await refresh(boot(),json(first),text(other),raw(other));const edited=await publishEdit(s);
+ const otherLink=site(first.name,'different');
+ const changed=await refresh(edited,json(otherLink),text(other),raw(other));
+ assert.equal(get(changed,'fixed').state,'accepted');assert.equal(get(changed,'different').state,'pending');
+ assert.equal(inspect(changed).stats.unique,3);assert.deepEqual(inspect(changed).editable.find(r=>r.corrected).candidates,[]);
+ assert.equal((await refresh(changed,json(switched),text(other),raw(other))).text,edited.text);
+});
+test('publish on edit requires an already released route, never unblocks a denied link',async()=>{
+ const s=await refresh(boot(),json(first,fixedSite),text(other),raw(other));
+ await assert.rejects(publishEdit(s,switched,fixedSite.api));
+ const blocked=await decide(s,'fixed','block');const gone=await refresh(blocked,json(first),text(other),raw(other));
+ await assert.rejects(publishEdit(gone),/blocked/);assert(get(gone,'fixed').permanent);
+});
+test('check policy defaults, validation, undo and redo are independent of source schedule',async()=>{
+ const s=start(100),defaults=inspect(s).speed;assert.equal(defaults.days,3);assert.equal(defaults.delay,10);
+ const settings=speed=>apply(s,{action:'settings',period:7200,adult:true,speed},200);
+ for(const bad of [{days:0},{daily:1.2},{delay:-1},{auto:1},{requireSource:'yes'}])await assert.rejects(settings({...defaults,...bad}));
+ const speed={...defaults,days:2,daily:2,delay:15,excluded:false};const a=await settings(speed);
+ assert.deepEqual(inspect(a).speed,speed);const b=await restore(a);assert.deepEqual(inspect(b).speed,defaults);
+ assert.deepEqual(inspect(await apply(b,{action:'redo'},600)).speed,speed);
+});
+
+test('an upstream that catches up to the correction cannot mask the manual record, including a legacy override',async()=>{
+ let s=await refresh(boot(),json(first),text(other),raw(other));s=await publishEdit(s);
+ s.overrides['a.example.org/api']={name:fixedSite.name,api:fixedSite.api,detail:fixedSite.detail};
+ s=await refresh(s,json({...fixedSite,name:'上游改名'}),text(other),raw(other));
+ assert.equal(get(s,'fixed').state,'accepted');const item=inspect(s).editable.find(x=>x.api===fixedSite.api);
+ assert(item.corrected);assert.equal(item.name,fixedSite.name);assert.equal(item.candidates[0].api,fixedSite.api);
+});

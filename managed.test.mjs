@@ -146,7 +146,9 @@ test('manual checks are authenticated, limited to stored routes and never mutate
    const [result]=await response.json();assert.equal(result.status,expected);assert(result.ms>=0);
    assert(!/private|https:|vod_name/.test(JSON.stringify(result)));
  }
- assert.equal(calls,16);assert.deepEqual(await (await post({action:'state'},c)).json(),before);
+ assert.equal(calls,16);const after=await (await post({action:'state'},c)).json();
+ assert.equal(after.health.results[0].status,'blank');assert.equal(after.health.results[0].auto,false);
+ assert.deepEqual({...after,health:before.health},before);
  assert.equal(await (await call(sub)).text(),seed);assert.equal(data.get('catalog').history.length,0);
 });
 test('a slow interface check does not lock out sync or accept overlapping checks',async t=>{
@@ -285,4 +287,101 @@ test('old cached unreviewed and paused links are excluded on the first request, 
  assert.equal((await post({action:'block',ids:[info.rows[0].id],rev:info.rev},cookie)).status,200);
  assert(!data.get('catalog').paused);assert(data.get('catalog').blocks['other.example.org/api']);
  for(const p of [sub,tv,'/tvbox-list/'+env.SUB_KEY])assert.equal((await call(p)).status,503);
+});
+
+
+function healthFixture(t){
+ const f=fixture(),{data,env}=f;
+ const storage={get:async k=>structuredClone(data.get(k)),put:async(k,v)=>data.set(k,structuredClone(v)),
+  setAlarm:async ms=>data.set('wake',ms),deleteAlarm:async()=>data.delete('wake')};
+ const restart=()=>{const instance=new CatalogStore({storage},env);env.CATALOG.get=()=>instance;return instance};restart();
+ let now=Date.UTC(2027,0,1,15,45);t.mock.method(Date,'now',()=>now);
+ const advance=seconds=>now+=seconds*1000;
+ const run=async()=>{assert(data.has('wake'));now=Math.max(now,data.get('wake'));data.delete('wake');await restart().alarm()};
+ const calls=[],fail=new Set();let feed=[row];
+ t.mock.method(globalThis,'fetch',async url=>{
+  const u=new URL(url);
+  if(u.hostname.startsWith('feed'))return Response.json({version:1,sources:feed});
+  calls.push(u.hostname);
+  if(fail.has(u.hostname))return new Response('not stored',{status:530});
+  return Response.json({list:[{vod_id:1,vod_name:'not stored'}]});
+ });
+ const send=async(action,fields={})=>{
+  const c=await f.login();const response=await f.post({action,rev:data.get('catalog').rev,...fields},c);
+  assert.equal(response.status,200);return response.json();
+ };
+ return {...f,send,advance,run,calls,fail,feed:items=>feed=items};
+}
+const manualApi='https://manual.example.org/api';
+const changeDemo={previous:row.api,name:'校正',api:manualApi,detail:row.detail,publish:true};
+test('refresh queues a durable delayed job for accepted, pending and blocked routes; skipped ticks do not',async t=>{
+ const {send,run,feed,data,calls,advance,env}=healthFixture(t);
+ const list=[row,...Array.from({length:7},(_,i)=>{
+   const key='test'+i;return {...row,api:`https://${key}.example.org/api`,key};
+ })];feed(list);
+ const refreshed=await send('refresh');assert.equal(data.get('wake'),Date.now()+600000);
+ const when=data.get('wake');await env.CATALOG.get().alarm();assert.equal(calls.length,0);
+ const changed=await send('block',{ids:[refreshed.rows[1].id]});assert.equal(changed.count,1);
+ await run();while(data.has('wake'))await run();assert.equal(new Set(calls).size,8);assert.equal(calls.length,8);
+ const result=await send('state');assert.equal(result.rev,changed.rev);assert.deepEqual(result.undo,changed.undo);
+ assert.equal(result.health.results.length,8);assert.equal(result.health.next,0);assert(!JSON.stringify(result.health).includes('not stored'));
+ assert(Date.now()>=when);advance(10);await env.CATALOG.get().alarm();assert.equal(calls.length,8);
+ const s=data.get('catalog');s.next=Math.floor(Date.now()/1000)+900;
+ await worker.scheduled({scheduledTime:Date.now()},env);assert(!data.has('wake'));
+ advance(900);await worker.scheduled({scheduledTime:Date.now()},env);assert.equal(data.get('wake'),Date.now()+600000);
+ await send('settings',{adult:true,period:3600,speed:{...result.speed,auto:false}});assert(!data.has('wake'));
+ await send('refresh');assert(!data.has('wake'));
+});
+test('same-batch comparison uses consecutive Beijing days, keeps the subscription and resets on keep',async t=>{
+ const {send,run,fail,advance,call,sub}=healthFixture(t);
+ await send('refresh');await send('editResource',changeDemo);fail.add('manual.example.org');
+ await run();const state=async()=>send('state');const summary=async()=>(await state()).health.results.find(r=>r.api===manualApi);
+ assert.equal((await summary()).days,1);assert.equal((await summary()).review,false);
+ const cycle=async()=>{await send('refresh');await run()};
+ await cycle();assert.equal((await summary()).days,2); // 23:55 then 00:05 in Beijing
+ await cycle();assert.equal((await summary()).days,2);assert(!(await summary()).review);
+ advance(86400);fail.add('demo.example.org');await cycle();assert(!(await summary()).review);
+ fail.clear();fail.add('manual.example.org');await cycle();assert((await summary()).review);
+ assert.equal(decodeFormat2(await (await call(sub)).text())[0].api,manualApi);
+ assert.equal((await state()).rows[0].state,'accepted');
+ await send('keep',{previous:manualApi});assert(!(await summary()).review);
+ await cycle();assert(!(await summary()).review);advance(2*86400);await cycle();assert.equal((await summary()).days,1);
+});
+test('policy scopes automatic checks and manual repeats never count toward daily alerts',async t=>{
+ const {send,run,fail,calls,data}=healthFixture(t);const s=await send('state');
+ await send('settings',{period:1800,adult:true,speed:{...s.speed,delay:5,days:1,daily:2,excluded:false}});
+ await send('refresh',{id:'1'});assert.equal(data.get('wake'),Date.now()+300000);
+ await send('editResource',changeDemo);fail.add('manual.example.org');await run();
+ for(let i=0;i<3;i++)await send('check',{apis:[manualApi]});
+ const read=async()=>(await send('state')).health.results.find(r=>r.api===manualApi);
+ assert.equal((await read()).review,false);assert.equal((await read()).auto,false);
+ await send('refresh');await run();assert.equal((await read()).review,true);
+ await send('block',{ids:['manual.example.org/api']});const num=calls.length;
+ await send('refresh');assert(!data.has('wake'));assert.equal(calls.length,num);assert(!(await read()).review);
+});
+
+test('admin exposes distinct published review, speed settings, persistent sort/filter and explicitly confirmed edit',async()=>{
+ const {call,admin}=fixture();const html=await (await call(admin)).text();
+ for(const label of ['系统设置','来源更新周期','自动测速','连续失败天数','每天至少失败','已放行待复核','保留手动地址','采用此来源地址','对比测速','保存并放行新地址','最近测试','连续失败天数 ↓'])assert(html.includes(label),label);
+});
+
+test('an outstanding alert follows the correction, not a stale upstream URL; keeping it is reversible',async t=>{
+ const {send,run,fail,feed}=healthFixture(t);let s=await send('state');
+ const read=async()=>(await send('state')).health.results.find(r=>r.api===manualApi);
+ await send('settings',{period:3600,adult:true,speed:{...s.speed,days:1}});
+ await send('refresh');await send('editResource',changeDemo);fail.add('manual.example.org');await run();assert((await read()).review);
+ feed([{...row,api:'https://next.example.org/api'}]);s=await send('refresh');assert((await read()).review);
+ assert.equal(s.editable[0].candidates[0].api,'https://next.example.org/api');
+ await send('keep',{previous:manualApi});assert(!(await read()).review);assert.equal((await read()).days,0);
+ await send('undo');assert((await read()).review);await send('redo');assert(!(await read()).review);
+});
+test('an in-flight alarm cannot overwrite a changed address or consume its undo',async t=>{
+ const {send,run,data,env}=healthFixture(t);await send('refresh');
+ let unblock,started;const pause=new Promise(r=>unblock=r),began=new Promise(r=>started=r);
+ t.mock.method(globalThis,'fetch',async()=>{started();await pause;return Response.json({list:[]})});
+ const running=run();await began;const s=await send('editResource',changeDemo);unblock();await running;
+ assert(data.has('wake'));const after=await send('state');assert.equal(after.health.results.length,0);
+ assert.equal(after.released[0].api,manualApi);assert.deepEqual(after.undo,s.undo);
+ await run();const done=await send('state');assert.equal(done.health.results.length,2);assert.equal(done.rev,s.rev);
+ assert.equal((await send('undo')).released[0].api,row.api);
 });
