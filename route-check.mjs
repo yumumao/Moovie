@@ -136,7 +136,11 @@ export function showHealth(h,view,now){
     const last=h.latest[api];if(!last)continue;
     const log=h.history[api],pair=plan.pairs.get(api);
     const matches=pair?.active&&log?.signature===signature(pair);
-    results.push({api,...last,days:streak(log?.failures,1,day),today:log?.failures[day]||0,
+    // General reminders use the existing automatic failures, not comparison
+    // hits or the latest (possibly manual) probe. No new persistent decision.
+    const failureDays=streak(log?.failures,view.speed.daily,day);
+    const failureAlert=view.speed.auto&&plan.automatic.has(api)&&failureDays>=view.speed.days;
+    results.push({api,...last,failureAlert,failureDays,days:streak(log?.failures,1,day),today:log?.failures[day]||0,
       qualifying:matches?streak(log.hits,view.speed.daily,day):0,review:Boolean(matches&&log.alert)});
   }
   return {last:h.last,next:h.queue[0]?Math.ceil(h.queue[0]/1000):0,running:Boolean(h.run),results};

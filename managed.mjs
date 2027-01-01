@@ -120,7 +120,9 @@ export class CatalogStore {
       if((await this.load()).rev!==current.rev)return;
       const h=await this.health();rememberChecks(h,items);await this.store(h,null,false);
     });
-    return reply(items.slice(0,cmd.apis.length).map(({status,ms,at})=>({status,ms,at})));
+    // A comparison includes the server-selected upstreams, keyed by URL. Keep
+    // ordinary single/batch replies positional and free of address metadata.
+    return reply(items.map(({api,status,ms,at})=>cmd.compare===true?{api,status,ms,at}:{status,ms,at}));
   }
   async load(){
     const saved=await this.storage.get('catalog');

@@ -385,3 +385,73 @@ test('an in-flight alarm cannot overwrite a changed address or consume its undo'
  await run();const done=await send('state');assert.equal(done.health.results.length,2);assert.equal(done.rev,s.rev);
  assert.equal((await send('undo')).released[0].api,row.api);
 });
+
+test('a manual comparison reports every distinct tested address, keeps ordinary checks compact and does not count failures',async t=>{
+ const {send,calls,fail,data}=healthFixture(t);
+ await send('refresh');await send('editResource',changeDemo);fail.add('manual.example.org');
+ const before=structuredClone(data.get('catalog'));
+ const pair=await send('check',{apis:[manualApi],compare:true});
+ assert.deepEqual(calls.sort(),['demo.example.org','manual.example.org']);
+ const state=await send('state');assert.equal(state.health.results.length,2);
+ assert.deepEqual(pair.map(({api,status})=>[api,status]),[[manualApi,'http-530'],[row.api,'ok']]);
+ for(const result of pair){
+   assert.deepEqual(Object.keys(result).sort(),['api','at','ms','status']);
+   const saved=state.health.results.find(r=>r.api===result.api);
+   assert.equal(saved.status,result.status);assert.equal(saved.at,result.at);assert.equal(saved.days,0);assert(!saved.review);
+ }
+ calls.length=0;const single=await send('check',{apis:[manualApi]});
+ assert.deepEqual(calls,['manual.example.org']);assert.deepEqual(Object.keys(single[0]).sort(),['at','ms','status']);
+ assert.deepEqual(data.get('catalog'),before);
+});
+
+test('source requirement only changes the count for corrected published pairs, never the raw failure history',async t=>{
+ for(const requireSource of [true,false])await t.test('requireSource='+requireSource,async t=>{
+   const {send,run,fail}=healthFixture(t);const s=await send('state');
+   await send('settings',{period:3600,adult:true,speed:{...s.speed,days:1,requireSource}});
+   await send('refresh');await send('editResource',changeDemo);
+   fail.add('manual.example.org');fail.add('demo.example.org');await run();
+   const {health,released}=await send('state');assert.equal(health.results.length,2);
+   for(const r of health.results){assert.equal(r.days,1);assert.equal(r.review,!requireSource&&r.api===manualApi)}
+   assert.deepEqual(released.map(r=>r.api),[manualApi]);
+ });
+});
+
+test('automatic failure reminders cover all selected addresses without admitting, blocking or flagging ordinary routes for review',async t=>{
+ const {send,run,feed,fail,data,advance}=healthFixture(t);
+ const other=key=>({...row,key,name:key,api:`https://${key}.example.org/api`});
+ feed([row,other('pending'),other('blocked')]);
+ const s=await send('state');const speed={...s.speed,days:1,daily:2,compare:false};
+ await send('settings',{period:3600,adult:true,speed});advance(3600);
+ await send('refresh');const before=await send('block',{ids:['blocked.example.org/api']});
+ for(const key of ['demo','pending','blocked'])fail.add(key+'.example.org');
+ const alerts=async()=> (await send('state')).health.results.filter(r=>r.failureAlert).map(r=>r.api).sort();
+ await run();assert.deepEqual(await alerts(),[]);
+ await send('check',{apis:[row.api]});assert.deepEqual(await alerts(),[]);
+ await send('refresh');const catalog=structuredClone(data.get('catalog'));await run();
+ assert.deepEqual(await alerts(),[row.api,other('pending').api,other('blocked').api].sort());
+ const after=await send('state');assert.deepEqual(after.rows,before.rows);assert.deepEqual(after.released,before.released);
+ assert(after.health.results.every(r=>!r.review));assert.deepEqual(data.get('catalog'),catalog);
+ await send('settings',{period:3600,adult:true,speed:{...speed,excluded:false}});assert.deepEqual(await alerts(),[row.api]);
+ await send('settings',{period:3600,adult:true,speed:{...speed,auto:false}});assert.deepEqual(await alerts(),[]);
+ await send('settings',{period:3600,adult:true,speed});advance(2*86400);assert.deepEqual(await alerts(),[]);
+});
+
+test('all-address reminders distinguish the source candidate from a working manual link and respect the Beijing day threshold',async t=>{
+ const {send,run,fail,advance}=healthFixture(t);
+ await send('refresh');await send('editResource',changeDemo);fail.add('demo.example.org');
+ const read=async()=> (await send('state')).health.results.filter(r=>r.failureAlert).map(r=>r.api);
+ await run();assert.deepEqual(await read(),[]);
+ await send('refresh');await run();assert.deepEqual(await read(),[]);
+ advance(86400);await send('refresh');await run();assert.deepEqual(await read(),[row.api]);
+ assert((await send('state')).health.results.every(r=>!r.review));
+});
+
+test('a manually added link without a candidate can trigger a general reminder but not a correction review',async t=>{
+ const {send,run,fail}=healthFixture(t);const s=await send('state');
+ await send('settings',{period:3600,adult:true,speed:{...s.speed,days:1,requireSource:false}});
+ await send('addResource',{api:manualApi,detail:row.detail,name:'Added'});
+ await send('allow',{ids:['manual.example.org/api']});await send('refresh');
+ fail.add('manual.example.org');await run();
+ const after=await send('state'),item=after.health.results.find(r=>r.api===manualApi);
+ assert(item.failureAlert);assert(!item.review);assert(after.released.some(r=>r.api===manualApi));
+});

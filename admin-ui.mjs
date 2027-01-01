@@ -29,7 +29,7 @@ export function page(nonce){return `<!doctype html><html lang="zh-CN"><head><met
 <div class="between"><div class="flex"><label for="format" class="sub">订阅格式</label><select id="format"><option value="sub">Moovie · Base58</option><option value="tvbox">TVBox · 单仓 sites</option><option value="tvbox-list">TVBox · 多仓 urls</option></select><button id="getLink">查看订阅链接</button></div><small>共享同一份放行清单，切换不影响旧链接。</small></div>
 <div class="metrics" id="metrics"></div><div class="between"><p id="schedule"></p><p id="health"></p></div>
 <div id="stats" aria-label="启用来源合并统计"></div>
-<div id="healthBar" class="flex"><small id="healthTime"></small><button id="healthRefresh">刷新测速结果</button><button id="reviewNotice" class="warn" hidden></button></div>
+<div id="healthBar" class="flex"><small id="healthTime"></small><button id="healthRefresh">刷新测速结果</button><button id="failureNotice" class="warn" hidden></button><button id="reviewNotice" class="warn" hidden></button></div>
 <nav><button data-tab="sources">订阅来源</button><button data-tab="resources">资源审核</button><button data-tab="released">实际放行</button><button data-tab="settings">系统设置</button><button data-tab="history">操作记录</button></nav>
 <div id="checkPanel" class="summary check" hidden><div><p id="checkStatus" role="status"></p><small>仅检查服务器能否读取视频列表。耗时不是播放速度，未通过不代表播放器一定不能用，也不会自动屏蔽。</small></div><button id="stopCheck">停止后续测试</button></div>
 <section class="panel" id="sources"><div class="between"><h2>订阅来源</h2><div class="flex"><select id="feedSort" aria-label="来源列表排序"></select><button id="add">＋ 添加来源</button></div></div>
@@ -37,6 +37,7 @@ export function page(nonce){return `<!doctype html><html lang="zh-CN"><head><met
 <section class="panel" id="resources" hidden><div class="between"><h2>资源审核</h2><button id="reviewAdd">＋ 手动添加资源</button></div><p id="policy"></p><button id="reviewHint" class="line warn" hidden></button>
 <p>每行一个资源链接，直连和加速分开审核。单独放行不受勾选影响；批量放行只处理勾选的链接。</p>
 <div class="filters"><div class="flex"><input type="search" id="search" placeholder="搜索名称、接口或网站" aria-label="搜索名称、接口或网站"><select id="scope" aria-label="审核状态"><option value="pending">未人工审核</option><option value="review">已放行待复核</option><option value="similar">待审核 · 名称相似</option><option value="exclude">屏蔽情况 · 已排除</option><option value="adult">成人网址</option><option value="manual">手动屏蔽</option><option value="accepted">已放行</option><option value="all">全部资源</option></select><select id="rowHealth" aria-label="审核测速筛选"></select><select id="from" aria-label="所属来源"></select><select id="rowSort" aria-label="审核列表排序"></select></div>
+<p id="failureScopeHint" hidden>按失败地址去重，手改和来源可能同列在一条线路下。请核对标记，勾选操作只处理当前线路，不处理其来源地址。</p>
 <div class="between pick"><label class="sub"><input type="checkbox" id="all"><span id="totals"></span></label><div class="flex"><button id="checkSelected">测试所选</button><button id="mark">改成人标记</button><button id="block" class="bad">屏蔽</button><button id="allow" class="primary" hidden>放行所选</button></div></div></div><div id="rows"></div></section>
 <section class="panel" id="released" hidden><div class="between"><h2>实际放行</h2><div class="flex"><span id="routeCount" class="pill"></span><button id="addResource">＋ 手动添加资源</button></div></div>
 <p>选择排序先预览，点击应用排序到订阅后，Moovie和TVBox才会按新顺序返回网站。单条可直接指定序号。</p>
@@ -51,9 +52,13 @@ export function page(nonce){return `<!doctype html><html lang="zh-CN"><head><met
 <div class="flex config"><label><input id="checkReleased" type="checkbox">已放行线路</label><label><input id="checkExcluded" type="checkbox">已排除及待审核线路</label><label><input id="checkCompare" type="checkbox">对比手改与来源地址</label></div>
 <p>自动、手动更新都会触发。后台分批读取接口首页，保存最近测试结果，不测试播放。测速不改变订阅，关闭自动测速会取消后续批次。</p>
 <h3>异常提醒</h3>
+<p><b>全链接失败提醒</b> · 所有纳入自动测速的接口分别计数，包括手动添加、已排除、待审核及参与对比的来源地址。达到以下门槛会在页首提醒，不改变放行或屏蔽状态。</p>
 <div class="between config"><label>连续失败天数 <input type="number" min="1" max="30" required id="checkDays"> 天</label><label>每天至少失败 <input type="number" min="1" max="48" required id="checkDaily"> 次</label></div>
-<div class="config"><label><input id="checkRequireSource" type="checkbox">只统计同一轮来源地址正常、手改地址失败的情况</label><p id="thresholdNote"></p></div>
-<p>按北京时间自然日统计，仅自动测速计入提醒。达到条件后进入「已放行待复核」，继续使用手改地址，直到你作出决定。</p>
+<p id="thresholdNote"></p>
+<p>按北京时间自然日统计，仅自动测速计数。当天测通不抵消之前的失败，整天未达门槛会中断连续计数。</p>
+<h3>手改地址复核</h3>
+<p>仅对已放行、且有不同来源地址的手改线路额外提醒。达到同一门槛后进入「已放行待复核」，保留手改地址，等你决定。</p>
+<div class="config"><label><input id="checkRequireSource" type="checkbox">只在同一轮来源正常、手改失败时计入复核</label><p id="sourceCondition"></p></div>
 <h3>内容过滤</h3>
 <div class="row"><div class="grow"><label for="adult"><b>屏蔽成人网址</b></label><p>默认开启。识别结果可用人工标记更正，已人工放行的成人资源仍会标明成人。</p></div><input id="adult" type="checkbox" role="switch" checked aria-label="屏蔽成人网址" title="清除成人资源"></div>
 <div class="row"><div><b>待审核和手动屏蔽的资源始终不放行</b><p>关闭开关只会放行仅因成人规则被拦截的资源。重新开启后，未获人工放行的成人资源会再次被拦截。</p></div></div><button id="saveSettings" class="primary line">保存并重新合并</button></section>
@@ -141,7 +146,7 @@ const client=String.raw`(()=>{
   function ask(title,note,fn){
     $('markField').hidden=$('routeField').hidden=true;$('markValue').value='keep';$('markValue').options[0].disabled=false;
     $('yes').disabled=false;$('markValue').onchange=null;$('routeValue').oninput=null;$('question').textContent=title;$('note').textContent=note;$('no').onclick=()=>$('confirm').close();$('yes').onclick=()=>{$('confirm').close();fn()};$('confirm').showModal()}
-  function go(key,filter){tab=key;document.querySelectorAll('[data-tab]').forEach(b=>{b.classList.toggle('active',b.dataset.tab===key);$(b.dataset.tab).hidden=b.dataset.tab!==key});if(filter){$('rowHealth').value='all';$('scope').value=filter;$('from').value='';$('search').value=''}if(key==='resources')list();if(key==='released')routes()}
+  function go(key,filter,healthFilter='all'){tab=key;document.querySelectorAll('[data-tab]').forEach(b=>{b.classList.toggle('active',b.dataset.tab===key);$(b.dataset.tab).hidden=b.dataset.tab!==key});if(filter){$('rowHealth').value=healthFilter;$('scope').value=filter;$('from').value='';$('search').value=''}if(key==='resources')list();if(key==='released')routes()}
   document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>go(b.dataset.tab));
   function editor(x){editId=x?.id;$('name').value=x?.name||'';$('url').value=x?.url||'';$('title').textContent=x?'编辑来源':'添加来源';$('tested').textContent='支持Moovie、LunaTV、Base58和监测清单。只检查清单格式，不测试视频接口。';$('edit').showModal()}
   function feed(x,i){
@@ -209,7 +214,8 @@ const client=String.raw`(()=>{
         const item=editables.get(pair.api);
         if(item?.corrected)group.append(el('span','pill','已修正'));
         if(review&&item)group.append(button('编辑',()=>resourceEditor(item)));
-        const status=el('span','status');status.dataset.api=pair.api;paint(status);group.append(status);body.append(group);
+        if(!item?.corrected)group.append(statusFor(pair.api));
+        body.append(group);
       }
     }
   }
@@ -223,14 +229,14 @@ const client=String.raw`(()=>{
   function explainSettings(){
     const auto=$('checkAuto').checked,compare=$('checkCompare').checked;
     $('checkRequireSource').disabled=!compare;
-    if(!compare)$('checkRequireSource').checked=true;
     const n=Number($('period').value),daily=Number($('checkDaily').value);
     $('thresholdNote').textContent=!auto?'当前只可手动测试，不会累计新的失败次数。':
-      !$('checkReleased').checked?'未勾选已放行线路，无法产生新的复核提醒。':
-      !compare?'已关闭对比测速，暂停新增手改地址复核提醒。':
       !n?'当前仅手动更新来源；更新后仍会按设置延时测速。':
       daily>86400/n?'每天的定时更新次数不足，需额外手动更新来源才能达到该门槛。':
-      '按当前周期，每天定时更新 '+86400/n+' 次。未达门槛的自然日会中断连续计数。';
+      '按当前周期，每天定时更新 '+86400/n+' 次。';
+    $('sourceCondition').textContent=!auto||!compare||!$('checkReleased').checked?'需同时开启自动测速、已放行线路和对比测速，才会新增复核提醒。':
+      $('checkRequireSource').checked?'已勾选：手改失败时，同一轮至少一个未手动屏蔽的来源接口有效才计入复核。不影响全链接失败提醒。':
+      '未勾选：手改失败就计入复核，两边都失败也算。不影响全链接失败提醒。';
   }
   function speedData(){
     const speed={};
@@ -243,21 +249,27 @@ const client=String.raw`(()=>{
   }
   for(const id of ['period',...Object.values(speedInputs)])$(id).oninput=explainSettings;
   for(const id of ['rowHealth','routeHealth']){
-    for(const [key,label] of Object.entries({all:'全部测速结果',ok:'接口有效',bad:'最近未通过',none:'尚未测试',streak:'连续失败',slow:'耗时 ≥ 1 秒',review:'已放行待复核',edited:'手动修正'}))$(id).append(new Option(label,key));
+    for(const [key,label] of Object.entries({all:'全部测速结果',ok:'接口有效',bad:'最近未通过',none:'尚未测试',failure:'全链接失败提醒',streak:'连续 ≥ 2 天有失败',slow:'耗时 ≥ 1 秒',review:'已放行待复核',edited:'手动修正'}))$(id).append(new Option(label,key));
   }
   function matchesHealth(r,id){
     const key=$(id).value,res=checked(r);
     if(key==='all')return true;
     if(key==='edited')return editables.get(r.api||r.apis?.[0])?.corrected;
+    if(key==='failure')return res?.failureAlert||editables.get(r.api||r.apis?.[0])?.candidates?.some(c=>results.get(c.api)?.failureAlert);
     if(!res)return key==='none';
     return {ok:res.status==='ok',bad:res.status!=='ok',streak:res.days>=2,slow:res.ms>=1000,review:res.review}[key];
   }
   function healthInfo(health){
     results.clear();for(const r of health.results)results.set(r.api,r);
+    const failures=health.results.filter(r=>r.failureAlert).length;
+    $('failureNotice').hidden=!failures;$('failureNotice').textContent='全链接失败提醒 · '+failures+' 个地址';
     const count=health.results.filter(r=>r.review).length;
     $('reviewNotice').hidden=!count;$('reviewNotice').textContent='已放行待复核 · '+count+' 条';
     $('healthTime').textContent=(health.last?'上轮自动测速 '+clock(health.last):'暂无自动测速记录')+
       (health.running?' · 正在分批测试':health.next?' · 下轮 '+clock(health.next):state.speed.auto?' · 来源更新后 '+state.speed.delay+' 分钟测速':' · 自动测速已关闭');
+  }
+  function statusFor(api,placeholder=''){
+    const status=el('span','status',placeholder);status.dataset.api=api;paint(status);return status;
   }
   function compareAddresses(body,item){
     if(!item?.corrected)return;
@@ -270,25 +282,25 @@ const client=String.raw`(()=>{
     }
     if(res?.review)box.append(el('strong','warn','订阅仍使用手动地址，请核对以下测试结果。'));
     else if(res?.qualifying)box.append(el('strong','warn','复核提醒进度 · 已连续 '+res.qualifying+' / '+state.speed.days+' 天达到门槛'));
-    address('当前地址',api);
-    if(item.original&&item.original!==api&&!candidates.some(c=>c.api===item.original))address('最初来源',item.original);
+    address('手改地址',api);box.append(statusFor(api,'尚未测试'));
+    if(item.original&&item.original!==api&&!candidates.some(c=>c.api===item.original))address('最初来源（仅供参考）',item.original);
     if(!item.candidates.length)box.append(el('p','','来源中未找到可靠对应项，保留现有修正。'));
     else if(!candidates.length)box.append(el('p','','当前地址与来源一致。'));
     for(const c of candidates){
       const line=el('div','candidate'),source=state.sources.find(x=>x.id===c.source);
       address('来源地址 · '+(source?.name||'原清单')+(source?.error?'（缓存）':''),c.api,line);
-      const status=el('div','status','尚未测试');status.dataset.api=c.api;paint(status);line.append(status);
+      line.append(statusFor(c.api,'尚未测试'));
       if(c.blocked)line.append(el('p','warn','该来源地址已手动屏蔽，需先单独解除。'));
       else if(published){
         const other=results.get(c.api);
         if(other&&other.status!=='ok')line.append(el('p','warn','来源地址未通过测试，建议先复测，不要直接切换。'));
-        if(res?.review&&res.status!=='ok'&&other?.status==='ok')line.append(el('p','','来源接口正常，可在播放器验证后切换。'));
+        if(res&&res.status!=='ok'&&other?.status==='ok')line.append(el('p','','来源接口正常，可在播放器验证后切换。'));
         line.append(button('采用此来源地址',()=>ask('改用来源地址并放行？','订阅将使用 '+c.api+'，保留当前排序和别名。请核对地址与内容后确认。',()=>change('adopt',{previous:api,api:c.api}))));
       }
       box.append(line);
     }
     const tools=el('div','flex');
-    if(candidates.length)tools.append(button('对比测速',()=>ask('对比测试？','检查当前接口和 '+candidates.length+' 个来源接口，手动测试不累计失败天数。',()=>runChecks([api],true)),'test-route'));
+    if(candidates.length)tools.append(button('对比测速',()=>ask('对比测试？','检查手改地址和 '+candidates.length+' 个来源接口，手动测试不累计失败天数。',()=>runChecks([api],candidates)),'test-route'));
     if(res?.review){
       tools.append(button('保留手动地址',()=>ask('继续使用手动地址？','清除此提醒，并从下一轮重新累计失败。',()=>change('keep',{previous:api})), 'primary'));
       tools.append(button('屏蔽此线路',()=>decide('block',[state.released.find(r=>r.api===api).id]),'bad'));
@@ -360,6 +372,7 @@ const client=String.raw`(()=>{
   }
   function list(){
     const filter=$('scope').value,q=$('search').value.trim().toLowerCase();chosen.clear();
+    $('failureScopeHint').hidden=$('rowHealth').value!=='failure';
     $('reviewHint').hidden=filter!=='pending'||$('reviewNotice').hidden;
     $('reviewHint').textContent='另有 '+$('reviewNotice').textContent+'，点击查看';
     visible=sorted(state.rows.filter(r=>{
@@ -433,8 +446,9 @@ const client=String.raw`(()=>{
     for(const r of listed){
       const line=el('div','row route'),body=el('div','grow'),top=el('div','flex'),tools=el('div','actions');
       top.append(el('b','',r.name),tags(r,false));body.append(top,el('p','',owners(r)+' · '+added(r)));reviewLinks(body,[r]);
-      const test=button('测试',()=>requestCheck([r.api]),'test-route');test.disabled=Boolean(batch);
-      const item=editables.get(r.api);compareAddresses(body,item);
+      const item=editables.get(r.api);
+      const test=button(item?.corrected?'仅测手改地址':'测试',()=>requestCheck([r.api]),'test-route');test.disabled=Boolean(batch);
+      compareAddresses(body,item);
       tools.append(test,button('编辑',()=>resourceEditor(item)),button('改名',()=>editRoute(r,r.index,true)),button('指定序号',()=>editRoute(r,r.index,false)));
       tools.append(button('屏蔽',()=>decideRoutes('block',[r]),'bad'));
       const select=el('label','pick-route'),input=el('input','');input.type='checkbox';input.checked=picked.has(r.route);
@@ -462,6 +476,7 @@ const client=String.raw`(()=>{
     const label=r.status==='ok'?'接口有效':failure(r.status);
     node.replaceChildren(el('span','',label+' · 耗时 '+r.ms+' ms'),el('small','advice','建议：'+advice(r.status)));
     node.append(el('small','','最近测试 '+clock(r.at)+' · '+(r.auto?'自动':'手动')+(r.days?' · 连续 '+r.days+' 天有失败':'')+(r.today?' · 今日失败 '+r.today+' 次':'')));
+    if(r.failureAlert)node.append(el('span','pill warn failure-tag','自动测速 · 连续 '+r.failureDays+' 天达到失败门槛'));
     node.classList.toggle('warn',r.status!=='ok');
   }
   function requestCheck(apis){
@@ -470,31 +485,38 @@ const client=String.raw`(()=>{
     ask('测试 '+distinct.length+' 条接口？','服务器将读取每条接口的第一页JSON视频列表，不测试影片播放。订阅格式只决定如何导出地址，不会转换接口响应。测试结果不会改变订阅。',()=>runChecks(distinct));
   }
   function stopChecks(){if(batch)batch.stop=true;$('stopCheck').disabled=true}
-  async function runChecks(apis,compare=false){
+  async function runChecks(apis,candidates=[]){
     if(batch)return;
+    // Only the stored primary is sent for a comparison. The Worker resolves
+    // the candidate addresses and reports every distinct result by address.
+    const compare=candidates.length>0,expected=new Set([...apis,...candidates.map(c=>c.api)]),total=expected.size;
     const job={rev:state.rev,stop:false};batch=job;
     let done=0,ok=0;
     function progress(label){
-      $('checkStatus').textContent=label+' '+done+'/'+apis.length+' · 有效 '+ok+' · 未通过 '+(done-ok)+' · 接口有效不代表可播放';
+      $('checkStatus').textContent=label+' '+done+'/'+total+' · 有效 '+ok+' · 未通过 '+(done-ok)+' · 接口有效不代表可播放';
       document.querySelectorAll('.status[data-api]').forEach(paint);
       document.querySelectorAll('.test-route').forEach(b=>b.disabled=Boolean(batch));
       routeControls();count();
     }
     $('checkPanel').hidden=$('stopCheck').hidden=$('stopCheck').disabled=false;progress('测试中');
     try{
-      while(done<apis.length&&!job.stop&&state?.rev===job.rev){
-        const part=apis.slice(done,done+3),checks=await request('check',{apis:part,compare});
+      for(let i=0;i<apis.length&&!job.stop&&state?.rev===job.rev;i+=3){
+        const part=apis.slice(i,i+3),checks=await request('check',{apis:part,compare});
         if(!state||state.rev!==job.rev)break;
-        checks.forEach((item,i)=>{results.set(part[i],{...results.get(part[i]),...item,auto:false});if(item.status==='ok')ok++});done+=checks.length;progress('测试中');
+        if(compare&&(checks.length!==total||new Set(checks.map(r=>r.api)).size!==total||checks.some(r=>!expected.has(r.api)))){
+          throw Error('对比结果不完整，请刷新页面后重试。');
+        }
+        checks.forEach((item,index)=>{
+          const api=compare?item.api:part[index];
+          results.set(api,{...results.get(api),...item,auto:false});if(item.status==='ok')ok++;
+        });
+        done+=checks.length;progress('测试中');
       }
-      if(compare&&state?.rev===job.rev){
-        const current=await request('state');
-        if(state?.rev===current.rev){healthInfo(current.health);go(tab);}
-      }
+      if(compare&&state?.rev===job.rev)go(tab);
     }catch(e){if(state)show(e.message)}finally{
       batch=null;$('stopCheck').hidden=true;
       if(state){
-        progress(done===apis.length?'测试完成':'已停止');
+        progress(done===total?'测试完成':'已停止');
         if(tab==='released'&&$('routeSort').value==='speed')routes();
         if(tab==='resources'&&$('rowSort').value==='speed')list();
       }
@@ -536,6 +558,7 @@ const client=String.raw`(()=>{
   }
   $('login').onsubmit=e=>{e.preventDefault();run(async()=>{const password=$('password').value;$('password').value='';await request('login',{password,remember:$('remember').checked});render(await request('state'))})};
   $('logout').onclick=()=>run(async()=>{await request('logout');loggedOut();location.reload()});
+  $('failureNotice').onclick=()=>go('resources','all','failure');
   $('reviewHint').onclick=$('reviewNotice').onclick=()=>go('resources','review');
   $('healthRefresh').onclick=()=>run(async()=>{
     const next=await request('state');
